@@ -3563,145 +3563,268 @@ app.MapGet("/api/admin/stats", async (
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
-    var startDate = fromDate.HasValue
-        ? DateTime.SpecifyKind(fromDate.Value.Date, DateTimeKind.Utc)
-        : DateTime.UtcNow.Date.AddDays(-29);
-    var endDate = toDate.HasValue
-        ? DateTime.SpecifyKind(toDate.Value.Date.AddDays(1).AddTicks(-1), DateTimeKind.Utc)
-        : DateTime.UtcNow;
-    if (endDate < startDate)
+    var reportOffset = TimeSpan.FromHours(7);
+    var localNow = DateTime.UtcNow + reportOffset;
+    var localStartDate = fromDate.HasValue ? fromDate.Value.Date : localNow.Date.AddDays(-29);
+    var localEndDate = toDate.HasValue ? toDate.Value.Date : localNow.Date;
+    if (localEndDate < localStartDate)
         return Results.BadRequest(new { message = "Khoảng thời gian bắt đầu không được lớn hơn ngày kết thúc." });
     if (categoryId is <= 0)
         return Results.BadRequest(new { message = "Danh mục linh kiện không hợp lệ." });
     if (categoryId.HasValue && !await context.Categories.AnyAsync(category => category.Id == categoryId.Value, cancellationToken))
         return Results.BadRequest(new { message = "Không tìm thấy danh mục linh kiện." });
 
-    var filteredOrders = context.Orders
-        .AsNoTracking()
-        .Where(order => order.CreatedAt >= startDate && order.CreatedAt <= endDate);
-    var reportOrders = categoryId.HasValue
-        ? filteredOrders.Where(order => order.OrderDetails.Any(detail =>
-            detail.Product != null && detail.Product.CategoryId == categoryId.Value))
-        : filteredOrders;
-    var paidOrders = reportOrders.Where(order => order.Status == OrderStatus.Completed && order.IsPaid);
-    var reportDetails = context.OrderDetails
-        .AsNoTracking()
-        .Where(detail => detail.Order != null
-            && detail.Order.Status == OrderStatus.Completed
-            && detail.Order.CreatedAt >= startDate
-            && detail.Order.CreatedAt <= endDate);
-    if (categoryId.HasValue)
-        reportDetails = reportDetails.Where(detail => detail.Product != null && detail.Product.CategoryId == categoryId.Value);
-    var paidDetails = reportDetails.Where(detail => detail.Order!.IsPaid);
+    var startDateUtc = DateTime.SpecifyKind(localStartDate - reportOffset, DateTimeKind.Utc);
+    var endDateUtc = DateTime.SpecifyKind(localEndDate.AddDays(1) - reportOffset, DateTimeKind.Utc).AddTicks(-1);
 
-    var orderSummary = await reportOrders
-        .GroupBy(_ => 1)
-        .Select(group => new
+    var filteredOrdersQuery = context.Orders
+        .AsNoTracking()
+        .Where(order => order.CreatedAt >= startDateUtc && order.CreatedAt <= endDateUtc);
+    if (categoryId.HasValue)
+    {
+        filteredOrdersQuery = filteredOrdersQuery.Where(order => order.OrderDetails.Any(detail =>
+            detail.Product != null && detail.Product.CategoryId == categoryId.Value));
+    }
+
+    var reportOrders = await filteredOrdersQuery
+        .OrderByDescending(order => order.CreatedAt)
+        .Select(order => new
+        {
+            order.Id,
+            order.OrderCode,
+            order.CreatedAt,
+            order.TotalAmount,
+            order.DiscountAmount,
+            order.VoucherCode,
+            order.Status,
+            order.PaymentMethod,
+            order.IsPaid,
+            order.ReceiverName,
+            order.ReceiverPhone,
+            CustomerEmail = order.CustomerEmail ?? (order.User != null ? order.User.Email : null),
+            Items = order.OrderDetails.Select(detail => new
+            {
+                detail.ProductId,
+                ProductName = detail.Product != null ? detail.Product.Name : "Sản phẩm đã xóa",
+                CategoryId = detail.Product != null ? detail.Product.CategoryId : 0,
+                CategoryName = detail.Product != null && detail.Product.Category != null ? detail.Product.Category.Name : "Khác",
+                detail.Quantity,
+                detail.UnitPrice
+            }).ToList()
+        })
+        .ToListAsync(cancellationToken);
+
+    var enrichedOrders = reportOrders.Select(order =>
+    {
+        var grossSubtotal = order.Items.Sum(item => item.UnitPrice * item.Quantity);
+        var netFactor = grossSubtotal > 0m && order.TotalAmount >= 0m && order.TotalAmount < grossSubtotal
+            ? order.TotalAmount / grossSubtotal
+            : 1m;
+        var relevantItems = categoryId.HasValue
+            ? order.Items.Where(item => item.CategoryId == categoryId.Value).ToList()
+            : order.Items;
+        var scopedAmount = categoryId.HasValue
+            ? Math.Round(relevantItems.Sum(item => item.UnitPrice * item.Quantity * netFactor), 0, MidpointRounding.AwayFromZero)
+            : order.TotalAmount;
+        var localDate = (order.CreatedAt + reportOffset).Date;
+        return new
+        {
+            order.Id,
+            order.OrderCode,
+            order.CreatedAt,
+            LocalDate = localDate,
+            order.TotalAmount,
+            ScopedAmount = scopedAmount,
+            NetFactor = netFactor,
+            order.DiscountAmount,
+            order.VoucherCode,
+            order.Status,
+            PaymentMethod = string.IsNullOrWhiteSpace(order.PaymentMethod) ? "COD" : order.PaymentMethod,
+            order.IsPaid,
+            order.ReceiverName,
+            order.ReceiverPhone,
+            order.CustomerEmail,
+            RelevantItems = relevantItems
+        };
+    }).ToList();
+
+    var completedOrderList = enrichedOrders.Where(order => order.Status == OrderStatus.Completed).ToList();
+    var processingOrderList = enrichedOrders.Where(order => order.Status is OrderStatus.Pending or OrderStatus.Confirmed or OrderStatus.Shipping).ToList();
+
+    var totalOrderCount = enrichedOrders.Count;
+    var completedOrderCount = completedOrderList.Count;
+    var pendingOrders = enrichedOrders.Count(order => order.Status == OrderStatus.Pending);
+    var confirmedOrders = enrichedOrders.Count(order => order.Status == OrderStatus.Confirmed);
+    var shippingOrders = enrichedOrders.Count(order => order.Status == OrderStatus.Shipping);
+    var processingOrders = processingOrderList.Count;
+    var cancelledOrders = enrichedOrders.Count(order => order.Status is OrderStatus.Cancelled or OrderStatus.DeliveryFailed);
+    var refundedOrders = enrichedOrders.Count(order => order.Status == OrderStatus.Refunded);
+    var paidOrderCount = completedOrderList.Count(order => order.IsPaid);
+    var unreconciledCodOrders = completedOrderList.Count(order =>
+        string.Equals(order.PaymentMethod, "COD", StringComparison.OrdinalIgnoreCase) && !order.IsPaid);
+
+    var totalRevenue = completedOrderList.Sum(order => order.ScopedAmount);
+    var pendingRevenue = processingOrderList.Sum(order => order.ScopedAmount);
+    var reconciledRevenue = completedOrderList.Where(order => order.IsPaid).Sum(order => order.ScopedAmount);
+    var unreconciledCodRevenue = completedOrderList
+        .Where(order => string.Equals(order.PaymentMethod, "COD", StringComparison.OrdinalIgnoreCase) && !order.IsPaid)
+        .Sum(order => order.ScopedAmount);
+    var averageOrderValue = completedOrderCount == 0
+        ? 0m
+        : Math.Round(totalRevenue / completedOrderCount, 0, MidpointRounding.AwayFromZero);
+    var totalComponentsSold = completedOrderList.Sum(order => order.RelevantItems.Sum(item => item.Quantity));
+
+    var periodLengthDays = Math.Max(1, (localEndDate - localStartDate).Days + 1);
+    var dailyCompletedLookup = completedOrderList
+        .GroupBy(order => order.LocalDate)
+        .ToDictionary(group => group.Key, group => new
+        {
+            revenue = group.Sum(order => order.ScopedAmount),
+            orders = group.Count()
+        });
+    var dailyAllLookup = enrichedOrders
+        .GroupBy(order => order.LocalDate)
+        .ToDictionary(group => group.Key, group => new
         {
             totalOrders = group.Count(),
-            completedOrders = group.Count(order => order.Status == OrderStatus.Completed),
-            paidOrders = group.Count(order => order.Status == OrderStatus.Completed && order.IsPaid),
-            pendingOrders = group.Count(order => order.Status == OrderStatus.Pending),
-            cancelledOrders = group.Count(order => order.Status == OrderStatus.Cancelled || order.Status == OrderStatus.DeliveryFailed),
-            revenue = group.Sum(order => order.Status == OrderStatus.Completed && order.IsPaid ? order.TotalAmount : 0m)
-        })
-        .FirstOrDefaultAsync(cancellationToken);
-    var totalOrderCount = orderSummary?.totalOrders ?? 0;
-    var completedOrderCount = orderSummary?.completedOrders ?? 0;
-    var pendingOrders = orderSummary?.pendingOrders ?? 0;
-    var cancelledOrders = orderSummary?.cancelledOrders ?? 0;
-    var totalRevenue = categoryId.HasValue
-        ? await paidDetails.SumAsync(detail => detail.UnitPrice * detail.Quantity, cancellationToken)
-        : orderSummary?.revenue ?? 0m;
-    var paidOrderCount = orderSummary?.paidOrders ?? 0;
-    var averageOrderValue = paidOrderCount == 0 ? 0m : totalRevenue / paidOrderCount;
-    var totalComponentsSold = await reportDetails.SumAsync(detail => detail.Quantity, cancellationToken);
+            pendingRevenue = group
+                .Where(order => order.Status is OrderStatus.Pending or OrderStatus.Confirmed or OrderStatus.Shipping)
+                .Sum(order => order.ScopedAmount)
+        });
 
-    var revenueByDayData = categoryId.HasValue
-        ? await paidDetails
-            .GroupBy(detail => detail.Order!.CreatedAt.Date)
-            .Select(group => new
+    var dayDates = periodLengthDays <= 31
+        ? Enumerable.Range(0, periodLengthDays).Select(offset => localStartDate.AddDays(offset)).ToList()
+        : enrichedOrders.Select(order => order.LocalDate).Distinct().OrderBy(date => date).ToList();
+
+    var revenueByDay = dayDates
+        .Select(date =>
+        {
+            dailyCompletedLookup.TryGetValue(date, out var completedDay);
+            dailyAllLookup.TryGetValue(date, out var allDay);
+            return new
             {
-                date = group.Key,
-                revenue = group.Sum(detail => detail.UnitPrice * detail.Quantity),
-                orders = group.Select(detail => detail.OrderId).Distinct().Count()
-            })
-            .OrderBy(item => item.date)
-            .ToListAsync(cancellationToken)
-        : await paidOrders
-            .GroupBy(order => order.CreatedAt.Date)
-            .Select(group => new
-            {
-                date = group.Key,
-                revenue = group.Sum(order => order.TotalAmount),
-                orders = group.Count()
-            })
-            .OrderBy(item => item.date)
-            .ToListAsync(cancellationToken);
-    var revenueByDay = revenueByDayData
-        .Select(item => new { item.date, label = item.date.ToString("dd/MM"), item.revenue, item.orders })
+                date,
+                label = date.ToString("dd/MM"),
+                revenue = completedDay?.revenue ?? 0m,
+                pendingRevenue = allDay?.pendingRevenue ?? 0m,
+                orders = completedDay?.orders ?? 0,
+                totalOrders = allDay?.totalOrders ?? 0
+            };
+        })
         .ToList();
     var monthlyRevenue = revenueByDay
         .Select(item => new { item.date, item.revenue, count = item.orders })
         .ToList();
 
-    var revenueByCategory = await paidDetails
-        .GroupBy(detail => detail.Product != null && detail.Product.Category != null ? detail.Product.Category.Name : "Khác")
+    var completedItemRows = completedOrderList
+        .SelectMany(order => order.RelevantItems.Select(item => new
+        {
+            order.Id,
+            item.ProductId,
+            item.ProductName,
+            item.CategoryName,
+            item.Quantity,
+            NetRevenue = Math.Round(item.UnitPrice * item.Quantity * order.NetFactor, 0, MidpointRounding.AwayFromZero)
+        }))
+        .ToList();
+
+    var revenueByCategory = completedItemRows
+        .GroupBy(item => item.CategoryName)
         .Select(group => new
         {
             category = group.Key,
-            revenue = group.Sum(detail => detail.UnitPrice * detail.Quantity),
-            orders = group.Select(detail => detail.OrderId).Distinct().Count()
+            revenue = group.Sum(item => item.NetRevenue),
+            orders = group.Select(item => item.Id).Distinct().Count(),
+            unitsSold = group.Sum(item => item.Quantity)
         })
         .OrderByDescending(item => item.revenue)
-        .Take(6)
-        .ToListAsync(cancellationToken);
+        .Take(8)
+        .ToList();
 
-    var topSellingComponents = await reportDetails
-        .Where(detail => detail.Product != null)
-        .GroupBy(detail => new
-        {
-            detail.ProductId,
-            productName = detail.Product!.Name,
-            categoryName = detail.Product.Category != null ? detail.Product.Category.Name : "Khác"
-        })
+    var topSellingComponents = completedItemRows
+        .GroupBy(item => new { item.ProductId, item.ProductName, item.CategoryName })
         .Select(group => new
         {
             productId = group.Key.ProductId,
-            productName = group.Key.productName,
-            categoryName = group.Key.categoryName,
-            unitsSold = group.Sum(detail => detail.Quantity),
-            revenue = group.Sum(detail => detail.Order!.IsPaid ? detail.UnitPrice * detail.Quantity : 0m)
+            productName = group.Key.ProductName,
+            categoryName = group.Key.CategoryName,
+            unitsSold = group.Sum(item => item.Quantity),
+            revenue = group.Sum(item => item.NetRevenue)
         })
         .OrderByDescending(item => item.unitsSold)
         .ThenByDescending(item => item.revenue)
         .Take(10)
-        .ToListAsync(cancellationToken);
+        .ToList();
 
-    var revenueByPaymentMethod = categoryId.HasValue
-        ? await paidDetails
-            .GroupBy(detail => detail.Order!.PaymentMethod)
-            .Select(group => new
+    var revenueByPaymentMethod = completedOrderList
+        .GroupBy(order => order.PaymentMethod)
+        .Select(group => new
+        {
+            paymentMethod = group.Key,
+            revenue = group.Sum(order => order.ScopedAmount),
+            orders = group.Count(),
+            reconciledOrders = group.Count(order => order.IsPaid),
+            reconciledRevenue = group.Where(order => order.IsPaid).Sum(order => order.ScopedAmount)
+        })
+        .OrderByDescending(item => item.revenue)
+        .ToList();
+
+    var orderedStatuses = new[]
+    {
+        OrderStatus.Completed,
+        OrderStatus.Shipping,
+        OrderStatus.Confirmed,
+        OrderStatus.Pending,
+        OrderStatus.Cancelled,
+        OrderStatus.DeliveryFailed,
+        OrderStatus.Refunded
+    };
+    var orderStatusBreakdown = orderedStatuses
+        .Select(status =>
+        {
+            var matching = enrichedOrders.Where(order => order.Status == status).ToList();
+            return new
             {
-                paymentMethod = group.Key,
-                revenue = group.Sum(detail => detail.UnitPrice * detail.Quantity),
-                orders = group.Select(detail => detail.OrderId).Distinct().Count()
-            })
-            .OrderByDescending(item => item.revenue)
-            .ToListAsync(cancellationToken)
-        : await paidOrders
-            .GroupBy(order => order.PaymentMethod)
-            .Select(group => new
+                status = status.ToString(),
+                count = matching.Count,
+                amount = matching.Sum(order => order.ScopedAmount)
+            };
+        })
+        .Where(item => item.count > 0)
+        .ToList();
+
+    var purchaseHistory = enrichedOrders
+        .Take(200)
+        .Select(order => new
+        {
+            id = order.Id,
+            orderCode = order.OrderCode,
+            createdAt = order.CreatedAt,
+            receiverName = order.ReceiverName,
+            receiverPhone = order.ReceiverPhone,
+            customerEmail = order.CustomerEmail,
+            status = order.Status.ToString(),
+            paymentMethod = order.PaymentMethod,
+            isPaid = order.IsPaid,
+            totalAmount = order.ScopedAmount,
+            orderTotalAmount = order.TotalAmount,
+            discountAmount = order.DiscountAmount,
+            voucherCode = order.VoucherCode,
+            itemCount = order.RelevantItems.Sum(item => item.Quantity),
+            items = order.RelevantItems.Select(item => new
             {
-                paymentMethod = group.Key,
-                revenue = group.Sum(order => order.TotalAmount),
-                orders = group.Count()
-            })
-            .OrderByDescending(item => item.revenue)
-            .ToListAsync(cancellationToken);
+                productId = item.ProductId,
+                productName = item.ProductName,
+                categoryName = item.CategoryName,
+                quantity = item.Quantity,
+                unitPrice = item.UnitPrice,
+                subtotal = item.UnitPrice * item.Quantity
+            }).ToList()
+        })
+        .ToList();
 
     var buildQuery = context.PcBuilds.AsNoTracking()
-        .Where(build => build.CreatedAt >= startDate && build.CreatedAt <= endDate);
+        .Where(build => build.CreatedAt >= startDateUtc && build.CreatedAt <= endDateUtc);
     if (categoryId.HasValue)
         buildQuery = buildQuery.Where(build => build.Items.Any(item => item.Product != null && item.Product.CategoryId == categoryId.Value));
     var pcBuildTrends = await buildQuery
@@ -3716,49 +3839,68 @@ app.MapGet("/api/admin/stats", async (
         .OrderByDescending(item => item.configurations)
         .ToListAsync(cancellationToken);
 
-    var periodLengthDays = Math.Max(1, (endDate.Date - startDate.Date).Days + 1);
-    var previousPeriodStart = startDate.AddDays(-periodLengthDays);
-    var previousPeriodEnd = startDate.AddDays(-1);
-    var previousRevenue = categoryId.HasValue
-        ? await context.OrderDetails
-            .AsNoTracking()
-            .Where(detail => detail.Order != null
-                && detail.Order.Status == OrderStatus.Completed
-                && detail.Order.IsPaid
-                && detail.Order.CreatedAt >= previousPeriodStart
-                && detail.Order.CreatedAt <= previousPeriodEnd
-                && detail.Product != null
-                && detail.Product.CategoryId == categoryId.Value)
-            .SumAsync(detail => detail.UnitPrice * detail.Quantity, cancellationToken)
-        : await context.Orders
-            .AsNoTracking()
-            .Where(order => order.Status == OrderStatus.Completed
-                && order.IsPaid
-                && order.CreatedAt >= previousPeriodStart
-                && order.CreatedAt <= previousPeriodEnd)
-            .SumAsync(order => order.TotalAmount, cancellationToken);
+    var previousPeriodStartUtc = startDateUtc.AddDays(-periodLengthDays);
+    var previousPeriodEndUtc = startDateUtc.AddTicks(-1);
+    var previousCompletedOrders = await context.Orders
+        .AsNoTracking()
+        .Where(order => order.Status == OrderStatus.Completed
+            && order.CreatedAt >= previousPeriodStartUtc
+            && order.CreatedAt <= previousPeriodEndUtc
+            && (!categoryId.HasValue || order.OrderDetails.Any(detail =>
+                detail.Product != null && detail.Product.CategoryId == categoryId.Value)))
+        .Select(order => new
+        {
+            order.TotalAmount,
+            Items = order.OrderDetails.Select(detail => new
+            {
+                CategoryId = detail.Product != null ? detail.Product.CategoryId : 0,
+                detail.Quantity,
+                detail.UnitPrice
+            }).ToList()
+        })
+        .ToListAsync(cancellationToken);
+
+    var previousRevenue = previousCompletedOrders.Sum(order =>
+    {
+        if (!categoryId.HasValue) return order.TotalAmount;
+        var gross = order.Items.Sum(item => item.UnitPrice * item.Quantity);
+        var factor = gross > 0m && order.TotalAmount >= 0m && order.TotalAmount < gross ? order.TotalAmount / gross : 1m;
+        return Math.Round(order.Items.Where(item => item.CategoryId == categoryId.Value).Sum(item => item.UnitPrice * item.Quantity * factor), 0, MidpointRounding.AwayFromZero);
+    });
     var growthRate = previousRevenue == 0
         ? (totalRevenue > 0 ? 100m : 0m)
-        : ((totalRevenue - previousRevenue) / previousRevenue) * 100m;
+        : Math.Round(((totalRevenue - previousRevenue) / previousRevenue) * 100m, 1);
 
     return Results.Ok(new
     {
         totalRevenue,
+        pendingRevenue,
+        reconciledRevenue,
+        unreconciledCodRevenue,
         totalOrders = totalOrderCount,
         completedOrders = completedOrderCount,
+        paidOrders = paidOrderCount,
+        unreconciledCodOrders,
+        processingOrders,
+        pendingOrders,
+        confirmedOrders,
+        shippingOrders,
         totalComponentsSold,
         cancelledOrders,
-        pendingOrders,
+        refundedOrders,
         averageOrderValue,
-        periodStart = startDate,
-        periodEnd = endDate,
+        periodStart = localStartDate,
+        periodEnd = localEndDate,
         growthRate,
         monthlyRevenue,
         revenueByDay,
         revenueByCategory,
         revenueByPaymentMethod,
+        orderStatusBreakdown,
         topSellingComponents,
         pcBuildTrends,
+        purchaseHistory,
+        purchaseHistoryTotalCount = totalOrderCount,
         categoryId
     });
 })

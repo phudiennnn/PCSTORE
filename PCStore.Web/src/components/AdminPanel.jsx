@@ -1,9 +1,10 @@
-import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { BarChart3, Users, Package, FolderTree, Settings, Database, Loader2, X, Save, Search, Pencil, Eye, EyeOff, Tag, ImagePlus, Plus, Minus, ClipboardList, KeyRound, UserPlus, ShieldCheck, FileClock, Download, RefreshCw } from 'lucide-react';
 import { adminService, orderService, getApiErrorMessage } from '../services/api';
 import OrderDocumentPreview from './OrderDocumentPreview';
 import CustomerLookup from './CustomerLookup';
 import WorkspaceLayout from './WorkspaceLayout';
+import AdminReportDashboard from './AdminReportDashboard';
 import { deliveryConfirmationLabels } from '../services/orderDelivery';
 import './AdminPanel.css';
 
@@ -32,6 +33,7 @@ const ORDER_STATUS_LABELS = {
   Shipping: 'Đã bàn giao vận chuyển / Đang giao hàng',
   Completed: 'Đã giao thành công',
   Cancelled: 'Đã hủy',
+  Refunded: 'Đã hoàn tiền',
   DeliveryFailed: 'Giao hàng thất bại',
 };
 
@@ -103,8 +105,6 @@ const REPORT_PURPOSE_LABELS = {
   general: 'Đa dụng',
 };
 
-const REPORT_COLORS = ['#22d3ee', '#3b82f6', '#a78bfa', '#34d399', '#fbbf24', '#fb7185'];
-
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({
   '&': '&amp;',
   '<': '&lt;',
@@ -166,7 +166,7 @@ const exportEmployeeCsv = employees => {
     ])
   ];
   const csv = rows.map(row => row.map(value => `"${String(value ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' });
   const fileName = `bao-cao-nhan-vien-${Date.now()}.csv`;
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -192,9 +192,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
   const [tab, setTab] = useState(catalogOnly ? 'products' : 'stats');
   const [loading, setLoading] = useState(false);
   const [stats, setStats] = useState(null);
-  const [reportRevision, setReportRevision] = useState(0);
-  const [reportRenderMs, setReportRenderMs] = useState(null);
-  const reportLoadStartedAt = useRef(null);
   const reportRequestId = useRef(0);
   const [users, setUsers] = useState([]);
   const [accounts, setAccounts] = useState([]);
@@ -287,17 +284,10 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
     return () => window.clearInterval(intervalId);
   }, []);
 
-  useLayoutEffect(() => {
-    if (reportLoadStartedAt.current === null) return;
-    setReportRenderMs(Math.round(performance.now() - reportLoadStartedAt.current));
-    reportLoadStartedAt.current = null;
-  }, [reportRevision]);
-
   const loadTab = useCallback(async (t) => {
     const requestId = t === 'stats' ? ++reportRequestId.current : null;
     if (t !== 'stats') reportRequestId.current += 1;
     if (t === 'stats' && statsFromDate && statsToDate && statsFromDate > statsToDate) {
-      reportLoadStartedAt.current = null;
       setLoading(false);
       setMsg('Ngày bắt đầu không được lớn hơn ngày kết thúc.');
       return;
@@ -306,7 +296,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
     setMsg('');
     try {
       if (t === 'stats') {
-        reportLoadStartedAt.current = performance.now();
         const [statsData, categoryData] = await Promise.all([
           adminService.getStats(statsFromDate, statsToDate, statsCategoryId === 'ALL' ? undefined : Number(statsCategoryId)),
           adminService.getCategories(),
@@ -314,7 +303,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
         if (requestId !== reportRequestId.current) return;
         setStats(statsData);
         setCategories(categoryData);
-        setReportRevision(revision => revision + 1);
       }
       if (t === 'accounts') setAccounts(await adminService.getAccounts());
       if (t === 'permissions') setPermissionMatrix(await adminService.getRolePermissions(permissionRole));
@@ -400,7 +388,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
       }
     } catch (error) {
       if (t === 'stats' && requestId !== reportRequestId.current) return;
-      if (t === 'stats') reportLoadStartedAt.current = null;
       setMsg(getApiErrorMessage(error, 'Không thể tải dữ liệu. Hãy làm mới hoặc thử lại.'));
     }
     finally {
@@ -437,6 +424,46 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
           connection = connected;
         } catch {
           if (active) setMsg('Không kết nối được cập nhật tồn kho realtime. Hãy làm mới danh sách để kiểm tra thay đổi.');
+        }
+      };
+      void connect();
+      return () => {
+        active = false;
+        void connection?.stop();
+      };
+    }
+    if (tab === 'stats') {
+      let active = true;
+      let connection;
+      const refreshStats = async () => {
+        if (!active) return;
+        try {
+          const statsData = await adminService.getStats(
+            statsFromDate,
+            statsToDate,
+            statsCategoryId === 'ALL' ? undefined : Number(statsCategoryId),
+          );
+          if (active) setStats(statsData);
+        } catch {
+          // Keep current report state if background refresh fails
+        }
+      };
+      const connect = async () => {
+        try {
+          const connected = await orderService.connectToNewOrderNotifications(
+            refreshStats,
+            refreshStats,
+            refreshStats,
+            undefined,
+            refreshStats,
+          );
+          if (!active) {
+            await connected.stop();
+            return;
+          }
+          connection = connected;
+        } catch {
+          // Realtime updates are optional for reports
         }
       };
       void connect();
@@ -489,7 +516,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
       active = false;
       connection?.stop();
     };
-  }, [tab, orderActionFilter]);
+  }, [tab, orderActionFilter, statsFromDate, statsToDate, statsCategoryId]);
 
   const handleReviewOrderAction = async (actionRequest, approve) => {
     setReviewingRequestId(actionRequest.id);
@@ -648,7 +675,9 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
     const end = new Date();
     end.setHours(0, 0, 0, 0);
     const start = new Date(end);
-    if (preset === '7days') {
+    if (preset === 'today') {
+      // start and end are both today
+    } else if (preset === '7days') {
       start.setDate(start.getDate() - 6);
     } else if (preset === 'month') {
       start.setDate(1);
@@ -674,28 +703,50 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
             ['Từ ngày', statsFromDate],
             ['Đến ngày', statsToDate],
             ['Danh mục', categories.find(category => String(category.id) === statsCategoryId)?.name || 'Tất cả'],
-            ['Doanh thu', stats.totalRevenue || 0],
+            ['Doanh thu hoàn tất', stats.totalRevenue || 0],
+            ['Giá trị đơn đang xử lý', stats.pendingRevenue || 0],
+            ['Đã thu / Đã đối soát COD', stats.reconciledRevenue || 0],
+            ['Chờ đối soát COD', stats.unreconciledCodRevenue || 0],
             ['Tổng đơn hàng', stats.totalOrders || 0],
             ['Đơn hoàn tất', stats.completedOrders || 0],
+            ['Đơn đang xử lý', stats.processingOrders || 0],
             ['Đơn hủy / thất bại', stats.cancelledOrders || 0],
-            ['Đơn chờ xử lý', stats.pendingOrders || 0],
+            ['Đơn hoàn tiền', stats.refundedOrders || 0],
             ['Số linh kiện bán ra', stats.totalComponentsSold || 0],
             ['Giá trị trung bình / đơn', stats.averageOrderValue || 0],
             ['Tăng trưởng so với kỳ trước (%)', stats.growthRate || 0],
           ]],
           ['Doanh thu theo ngày', [
-            ['Ngày', 'Doanh thu', 'Số đơn'],
-            ...(stats.revenueByDay || []).map(item => [item.label, item.revenue, item.orders]),
+            ['Ngày', 'Doanh thu hoàn tất', 'Giá trị đang xử lý', 'Đơn hoàn tất', 'Tổng đơn'],
+            ...(stats.revenueByDay || []).map(item => [item.label, item.revenue, item.pendingRevenue || 0, item.orders, item.totalOrders ?? item.orders]),
           ]],
           ['Doanh thu theo danh mục', [
-            ['Danh mục', 'Doanh thu', 'Số đơn'],
-            ...(stats.revenueByCategory || []).map(item => [item.category, item.revenue, item.orders]),
+            ['Danh mục', 'Doanh thu', 'Số đơn', 'Số lượng bán'],
+            ...(stats.revenueByCategory || []).map(item => [item.category, item.revenue, item.orders, item.unitsSold || 0]),
           ]],
           ['Top 10 linh kiện', [
             ['Xếp hạng', 'Linh kiện', 'Danh mục', 'Số lượng bán', 'Doanh thu'],
             ...(stats.topSellingComponents || []).map((item, index) => [index + 1, item.productName, item.categoryName, item.unitsSold, item.revenue]),
           ]],
-          ['Cấu hình PC', [
+          ['Thanh toán', [
+            ['Phương thức', 'Doanh thu', 'Số đơn', 'Đã đối soát', 'Doanh thu đã đối soát'],
+            ...(stats.revenueByPaymentMethod || []).map(item => [item.paymentMethod, item.revenue, item.orders, item.reconciledOrders || 0, item.reconciledRevenue || 0]),
+          ]],
+          ['Lịch sử mua hàng', [
+            ['Mã đơn', 'Thời gian đặt', 'Khách hàng', 'SĐT', 'Sản phẩm', 'Thanh toán', 'Trạng thái thanh toán', 'Trạng thái đơn', 'Tổng tiền'],
+            ...(stats.purchaseHistory || []).map(order => [
+              order.orderCode,
+              new Date(order.createdAt).toLocaleString('vi-VN'),
+              order.receiverName || 'Khách lẻ',
+              order.receiverPhone || '',
+              (order.items || []).map(item => `${item.productName} x${item.quantity}`).join('; '),
+              order.paymentMethod || 'COD',
+              order.isPaid ? 'Đã thanh toán' : (order.status === 'Completed' && order.paymentMethod === 'COD' ? 'Chờ đối soát COD' : 'Chưa thanh toán'),
+              ORDER_STATUS_LABELS[order.status] || order.status,
+              order.totalAmount || 0,
+            ]),
+          ]],
+          ...((stats.pcBuildTrends || []).length > 0 ? [['Cấu hình PC', [
             ['Mục đích', 'Số cấu hình', 'Tương thích', 'Giá trung bình'],
             ...(stats.pcBuildTrends || []).map(item => [
               REPORT_PURPOSE_LABELS[item.purpose] || item.purpose,
@@ -703,11 +754,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
               item.compatibleConfigurations,
               item.averageConfigurationPrice,
             ]),
-          ]],
-          ['Thanh toán', [
-            ['Phương thức', 'Doanh thu', 'Số đơn'],
-            ...(stats.revenueByPaymentMethod || []).map(item => [item.paymentMethod, item.revenue, item.orders]),
-          ]],
+          ]]] : []),
         ];
         const worksheetXml = sheets.map(([name, rows]) => `
           <Worksheet ss:Name="${escapeXml(name)}"><Table>
@@ -734,24 +781,25 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
         downloadBlob(new Blob(['\uFEFF', excelXml], { type: 'application/vnd.ms-excel;charset=utf-8;' }), `${fileName}.xls`);
       } else {
         const html2pdf = (await import('html2pdf.js')).default;
-        const rows = [
-          ['Ngày', 'Doanh thu', 'Số đơn'],
-          ...(stats.revenueByDay || []).map(item => [item.label, `${Number(item.revenue || 0).toLocaleString('vi-VN')}đ`, item.orders]),
-        ];
+        const dailyRows = (stats.revenueByDay || [])
+          .filter(item => Number(item.revenue || 0) > 0 || Number(item.totalOrders || 0) > 0)
+          .map(item =>
+            `<tr><td>${escapeHtml(item.label)}</td><td>${Number(item.revenue || 0).toLocaleString('vi-VN')}đ</td><td>${Number(item.pendingRevenue || 0).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td><td>${item.totalOrders ?? item.orders}</td></tr>`
+          ).join('');
         const categoryRows = (stats.revenueByCategory || []).map(item =>
-          `<tr><td>${escapeHtml(item.category)}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td></tr>`
+          `<tr><td>${escapeHtml(item.category)}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td><td>${item.unitsSold || 0}</td></tr>`
         ).join('');
         const paymentRows = (stats.revenueByPaymentMethod || []).map(item =>
-          `<tr><td>${escapeHtml(item.paymentMethod)}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td></tr>`
+          `<tr><td>${escapeHtml(item.paymentMethod)}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td><td>${item.reconciledOrders || 0}/${item.orders}</td></tr>`
         ).join('');
         const topRows = (stats.topSellingComponents || []).map((item, index) =>
           `<tr><td>${index + 1}</td><td>${escapeHtml(item.productName)}</td><td>${escapeHtml(item.categoryName)}</td><td>${item.unitsSold}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td></tr>`
         ).join('');
+        const historyRows = (stats.purchaseHistory || []).slice(0, 50).map(order =>
+          `<tr><td>${escapeHtml(order.orderCode)}</td><td>${escapeHtml(new Date(order.createdAt).toLocaleString('vi-VN'))}</td><td>${escapeHtml(order.receiverName || 'Khách lẻ')}</td><td>${escapeHtml(ORDER_STATUS_LABELS[order.status] || order.status)}</td><td>${Number(order.totalAmount || 0).toLocaleString('vi-VN')}đ</td></tr>`
+        ).join('');
         const buildRows = (stats.pcBuildTrends || []).map(item =>
           `<tr><td>${escapeHtml(REPORT_PURPOSE_LABELS[item.purpose] || item.purpose)}</td><td>${item.configurations}</td><td>${item.compatibleConfigurations}</td><td>${Number(item.averageConfigurationPrice).toLocaleString('vi-VN')}đ</td></tr>`
-        ).join('');
-        const dailyRows = rows.slice(1).map(row =>
-          `<tr><td>${escapeHtml(row[0])}</td><td>${escapeHtml(row[1])}</td><td>${escapeHtml(row[2])}</td></tr>`
         ).join('');
         const report = document.createElement('div');
         report.style.cssText = 'width:780px;padding:28px;color:#111827;background:#fff;font-family:Arial,sans-serif;font-size:12px;';
@@ -759,21 +807,23 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
           <h1 style="font-size:22px;margin:0 0 6px;">BÁO CÁO VÀ THỐNG KÊ DOANH THU</h1>
           <p style="margin:0 0 18px;">Thời gian: ${escapeHtml(statsFromDate)} - ${escapeHtml(statsToDate)} · Danh mục: ${escapeHtml(categories.find(category => String(category.id) === statsCategoryId)?.name || 'Tất cả')}</p>
           <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><tbody>
-            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Doanh thu</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.totalRevenue || 0).toLocaleString('vi-VN')}đ</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Đơn hoàn tất</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.completedOrders || 0}</td></tr>
-            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Tổng đơn</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.totalOrders || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Giá trị TB / đơn</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.averageOrderValue || 0).toLocaleString('vi-VN')}đ</td></tr>
-            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Linh kiện bán ra</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.totalComponentsSold || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Hủy / thất bại</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.cancelledOrders || 0}</td></tr>
-            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Đơn chờ xử lý</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.pendingOrders || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Tăng trưởng</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.growthRate || 0).toFixed(1)}%</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Doanh thu hoàn tất</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.totalRevenue || 0).toLocaleString('vi-VN')}đ</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Giá trị đang xử lý</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.pendingRevenue || 0).toLocaleString('vi-VN')}đ</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Tổng đơn hàng</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.totalOrders || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Đơn hoàn tất</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.completedOrders || 0}</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Giá trị TB / đơn</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.averageOrderValue || 0).toLocaleString('vi-VN')}đ</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Linh kiện bán ra</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.totalComponentsSold || 0}</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Đơn đang xử lý</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.processingOrders || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Hủy / Hoàn / Lỗi</th><td style="padding:6px;border:1px solid #cbd5e1;">${(stats.cancelledOrders || 0) + (stats.refundedOrders || 0)}</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Chờ đối soát COD</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.unreconciledCodRevenue || 0).toLocaleString('vi-VN')}đ (${stats.unreconciledCodOrders || 0} đơn)</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Tăng trưởng</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.growthRate || 0).toFixed(1)}%</td></tr>
           </tbody></table>
           <h2 style="font-size:16px;">Doanh thu theo ngày</h2>
-          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Ngày</th><th>Doanh thu</th><th>Số đơn</th></tr></thead><tbody>${dailyRows}</tbody></table>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Ngày</th><th>Doanh thu hoàn tất</th><th>Đang xử lý</th><th>Đơn hoàn tất</th><th>Tổng đơn</th></tr></thead><tbody>${dailyRows || '<tr><td colspan="5">Chưa có dữ liệu</td></tr>'}</tbody></table>
           <h2 style="font-size:16px;">Doanh thu theo danh mục</h2>
-          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Danh mục</th><th>Doanh thu</th><th>Số đơn</th></tr></thead><tbody>${categoryRows}</tbody></table>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Danh mục</th><th>Doanh thu</th><th>Số đơn</th><th>Số lượng</th></tr></thead><tbody>${categoryRows || '<tr><td colspan="4">Chưa có dữ liệu</td></tr>'}</tbody></table>
           <h2 style="font-size:16px;">Theo phương thức thanh toán</h2>
-          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Phương thức</th><th>Doanh thu</th><th>Số đơn</th></tr></thead><tbody>${paymentRows}</tbody></table>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Phương thức</th><th>Doanh thu</th><th>Số đơn</th><th>Đã đối soát</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="4">Chưa có dữ liệu</td></tr>'}</tbody></table>
           <h2 style="font-size:16px;">Top 10 linh kiện bán chạy</h2>
-          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>#</th><th>Linh kiện</th><th>Danh mục</th><th>Số lượng</th><th>Doanh thu</th></tr></thead><tbody>${topRows}</tbody></table>
-          <h2 style="font-size:16px;">Xu hướng cấu hình PC</h2>
-          <table style="width:100%;border-collapse:collapse;"><thead><tr><th>Mục đích</th><th>Số cấu hình</th><th>Tương thích</th><th>Giá trung bình</th></tr></thead><tbody>${buildRows}</tbody></table>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>#</th><th>Linh kiện</th><th>Danh mục</th><th>Số lượng</th><th>Doanh thu</th></tr></thead><tbody>${topRows || '<tr><td colspan="5">Chưa có dữ liệu</td></tr>'}</tbody></table>
+          <h2 style="font-size:16px;">Lịch sử mua hàng trong kỳ</h2>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Mã đơn</th><th>Thời gian</th><th>Khách hàng</th><th>Trạng thái</th><th>Tổng tiền</th></tr></thead><tbody>${historyRows || '<tr><td colspan="5">Chưa có đơn hàng</td></tr>'}</tbody></table>
+          ${buildRows ? `<h2 style="font-size:16px;">Xu hướng cấu hình PC</h2><table style="width:100%;border-collapse:collapse;"><thead><tr><th>Mục đích</th><th>Số cấu hình</th><th>Tương thích</th><th>Giá trung bình</th></tr></thead><tbody>${buildRows}</tbody></table>` : ''}
           <style>th,td{border:1px solid #cbd5e1;padding:6px;text-align:left}thead{background:#e2e8f0}tr{page-break-inside:avoid}</style>`;
         document.body.appendChild(report);
         try {
@@ -1337,239 +1387,29 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
             ) : (
               <>
                 {tab === 'stats' && stats && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white/90 p-3 shadow-[0_10px_24px_rgba(148,163,184,0.08)]">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <label className="text-[10px] text-slate-500">
-                        Khoảng thời gian
-                        <select value={statsPreset} onChange={event => setRevenuePreset(event.target.value)} className="mt-1 block rounded-xl border border-slate-300 bg-slate-50 px-2 py-1.5 text-slate-700 outline-none focus:border-blue-400">
-                          <option value="30days">30 ngày gần nhất</option>
-                          <option value="today">Hôm nay</option>
-                          <option value="7days">7 ngày qua</option>
-                          <option value="month">Tháng này</option>
-                          <option value="quarter">Quý này</option>
-                          <option value="custom">Tùy chọn</option>
-                        </select>
-                      </label>
-                      <label className="text-[10px] text-slate-500">
-                        Từ
-                        <input type="date" value={statsFromDate} onChange={event => { setStatsPreset('custom'); setStatsFromDate(event.target.value); }} className="mt-1 block rounded-xl border border-slate-300 bg-slate-50 px-2 py-1.5 text-slate-700 outline-none focus:border-blue-400" />
-                      </label>
-                      <label className="text-[10px] text-slate-500">
-                        Đến
-                        <input type="date" value={statsToDate} onChange={event => { setStatsPreset('custom'); setStatsToDate(event.target.value); }} className="mt-1 block rounded-xl border border-slate-300 bg-slate-50 px-2 py-1.5 text-slate-700 outline-none focus:border-blue-400" />
-                      </label>
-                      <label className="text-[10px] text-slate-500">
-                        Danh mục linh kiện
-                        <select value={statsCategoryId} onChange={event => setStatsCategoryId(event.target.value)} className="mt-1 block min-w-40 rounded-xl border border-slate-300 bg-slate-50 px-2 py-1.5 text-slate-700 outline-none focus:border-blue-400">
-                          <option value="ALL">Tất cả danh mục</option>
-                          {categories.map(category => <option key={category.id} value={category.id}>{category.name}</option>)}
-                        </select>
-                      </label>
-                      <button type="button" onClick={() => loadTab('stats')} className="rounded-xl bg-gradient-to-r from-blue-600 to-cyan-500 px-3 py-1.5 text-[10px] font-bold text-white shadow-[0_8px_18px_rgba(59,130,246,0.25)] hover:opacity-95">
-                        Áp dụng
-                      </button>
-                    </div>
-                    <div className="flex gap-2">
-                      {reportRenderMs !== null && (
-                        <span role="status" className={`self-center text-[9px] ${reportRenderMs < 2000 ? 'text-emerald-600' : 'text-amber-600'}`}>
-                          Báo cáo tải + render {reportRenderMs} ms
-                        </span>
-                      )}
-                      <button type="button" onClick={() => handleExportRevenueReport('xls')} disabled={reportExporting} className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[10px] font-bold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50">
-                        {reportExporting ? 'Đang xuất...' : 'Xuất Excel'}
-                      </button>
-                      <button type="button" onClick={() => handleExportRevenueReport('pdf')} disabled={reportExporting} className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-[10px] font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50">
-                        {reportExporting ? 'Đang xuất...' : 'Xuất PDF'}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-                    {[
-                      { label: 'Doanh thu', value: `${Number(stats.totalRevenue || 0).toLocaleString('vi-VN')}đ`, color: 'text-blue-600' },
-                      { label: 'Đơn hoàn tất', value: stats.completedOrders || 0, color: 'text-slate-800' },
-                      { label: 'Tổng đơn', value: stats.totalOrders || 0, color: 'text-slate-800' },
-                      { label: 'Linh kiện bán ra', value: stats.totalComponentsSold || 0, color: 'text-cyan-700' },
-                      { label: 'Hủy / thất bại', value: stats.cancelledOrders || 0, color: 'text-rose-600' },
-                      { label: 'TB / đơn', value: `${Number(stats.averageOrderValue || 0).toLocaleString('vi-VN')}đ`, color: 'text-emerald-600' },
-                    ].map(s => (
-                      <div key={s.label} className="rounded-2xl border border-slate-200 bg-white/90 p-4 shadow-[0_10px_22px_rgba(148,163,184,0.06)]">
-                        <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">{s.label}</p>
-                        <p className={`mt-2 text-lg font-black ${s.color}`}>{s.value}</p>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="grid gap-4 lg:grid-cols-[1.7fr_1fr]">
-                    <div className="rounded-2xl border border-slate-200 bg-white/90 p-4 shadow-[0_10px_24px_rgba(148,163,184,0.08)]">
-                      <div className="mb-3 flex items-center justify-between">
-                        <h3 className="font-bold text-blue-700">Xu hướng doanh thu</h3>
-                        <span className={`text-[10px] font-bold ${Number(stats.growthRate || 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                          {Number(stats.growthRate || 0) >= 0 ? '+' : ''}{Number(stats.growthRate || 0).toFixed(1)}% so với kỳ trước
-                        </span>
-                      </div>
-                      <div className="flex h-52 items-end gap-2 overflow-x-auto pb-2">
-                        {(stats.revenueByDay || []).map(item => {
-                          const maxValue = Math.max(...(stats.revenueByDay || []).map(day => day.revenue || 0), 1);
-                          const height = Math.max(12, ((item.revenue || 0) / maxValue) * 100);
-                          return (
-                            <div key={`${item.date}-${item.label}`} className="flex min-w-[32px] flex-1 flex-col items-center gap-2">
-                              <div className="flex h-full w-full items-end justify-center">
-                                <div className="w-full rounded-t-md bg-gradient-to-t from-cyan-500 to-cyan-300" style={{ height: `${height}%` }} title={`${item.label}: ${Number(item.revenue || 0).toLocaleString('vi-VN')}đ`} />
-                              </div>
-                              <span className="text-[9px] text-slate-400">{item.label}</span>
-                            </div>
-                          );
-                        })}
-                      </div>
-                      {(() => {
-                        const points = stats.revenueByDay || [];
-                        if (points.length === 0) return <p className="text-center text-[10px] text-slate-500">Chưa có dữ liệu để vẽ biểu đồ đường.</p>;
-                        const maxValue = Math.max(...points.map(point => Number(point.revenue || 0)), 1);
-                        const plotted = points.map((point, index) => {
-                          const x = points.length === 1 ? 400 : index / (points.length - 1) * 800;
-                          const y = 166 - Number(point.revenue || 0) / maxValue * 145;
-                          return `${x},${y}`;
-                        }).join(' ');
-                        return (
-                          <div className="mt-3 border-t border-cyan-950 pt-3">
-                            <p className="mb-2 text-[9px] text-slate-500">Biểu đồ đường · doanh thu theo ngày</p>
-                            <svg viewBox="0 0 800 180" preserveAspectRatio="none" role="img" aria-label="Biểu đồ đường doanh thu theo ngày" className="h-24 w-full overflow-visible">
-                              <polyline points={plotted} fill="none" stroke="#a78bfa" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-                              {points.map((point, index) => {
-                                const x = points.length === 1 ? 400 : index / (points.length - 1) * 800;
-                                const y = 166 - Number(point.revenue || 0) / maxValue * 145;
-                                return <circle key={point.date} cx={x} cy={y} r="4" fill="#a78bfa"><title>{point.label}: {Number(point.revenue || 0).toLocaleString('vi-VN')}đ</title></circle>;
-                              })}
-                            </svg>
-                          </div>
-                        );
-                      })()}
-                    </div>
-
-                    <div className="rounded-xl border border-cyan-950 bg-[#111a2e] p-4">
-                      <h3 className="mb-3 font-bold text-cyan-300">Doanh thu theo danh mục</h3>
-                      <div className="space-y-3">
-                        {(stats.revenueByCategory || []).map(item => {
-                          const percent = Math.max(12, ((item.revenue || 0) / Math.max(...(stats.revenueByCategory || []).map(c => c.revenue || 0), 1)) * 100);
-                          return (
-                            <div key={item.category}>
-                              <div className="mb-1 flex items-center justify-between text-[10px] text-slate-300">
-                                <span>{item.category}</span>
-                                <span>{Number(item.revenue || 0).toLocaleString('vi-VN')}đ</span>
-                              </div>
-                              <div className="h-2 rounded-full bg-slate-800">
-                                <div className="h-2 rounded-full bg-gradient-to-r from-cyan-400 to-blue-500" style={{ width: `${percent}%` }} />
-                              </div>
-                            </div>
-                          );
-                        })}
-                        {(!stats.revenueByCategory || stats.revenueByCategory.length === 0) && (
-                          <p className="text-[10px] text-slate-400">Chưa có dữ liệu doanh thu theo danh mục trong khoảng thời gian này.</p>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="grid gap-4 md:grid-cols-2">
-                    <div className="rounded-xl border border-cyan-950 bg-[#111a2e] p-4">
-                      <h3 className="mb-3 font-bold text-cyan-300">Cơ cấu doanh thu theo thanh toán</h3>
-                      {(() => {
-                        const payments = stats.revenueByPaymentMethod || [];
-                        const paymentTotal = payments.reduce((sum, item) => sum + Number(item.revenue || 0), 0);
-                        let position = 0;
-                        const gradient = payments.map((item, index) => {
-                          const start = position;
-                          position += paymentTotal ? Number(item.revenue || 0) / paymentTotal * 100 : 0;
-                          return `${REPORT_COLORS[index % REPORT_COLORS.length]} ${start}% ${position}%`;
-                        }).join(', ');
-                        return payments.length > 0 ? (
-                          <div className="flex flex-wrap items-center gap-4">
-                            <div aria-label="Biểu đồ tròn cơ cấu doanh thu theo phương thức thanh toán" className="h-32 w-32 shrink-0 rounded-full" style={{ background: `conic-gradient(${gradient})` }} />
-                            <div className="min-w-40 flex-1 space-y-2">
-                              {payments.map((item, index) => (
-                                <div key={item.paymentMethod} className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
-                                  <span className="flex items-center gap-2"><i className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: REPORT_COLORS[index % REPORT_COLORS.length] }} />{item.paymentMethod || 'Chưa xác định'}</span>
-                                  <span>{(paymentTotal ? Number(item.revenue || 0) / paymentTotal * 100 : 0).toFixed(1)}% · {Number(item.revenue || 0).toLocaleString('vi-VN')}đ</span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        ) : <p className="text-[10px] text-slate-400">Chưa có dữ liệu thanh toán.</p>;
-                      })()}
-                    </div>
-
-                    <div className="rounded-xl border border-cyan-950 bg-[#111a2e] p-4">
-                      <h3 className="mb-3 font-bold text-cyan-300">Tổng quan</h3>
-                      <div className="space-y-2 text-[10px] text-slate-300">
-                        <div className="flex items-center justify-between rounded-lg border border-cyan-900 bg-[#0c1424] px-3 py-2">
-                          <span>Doanh thu ngày gần nhất</span>
-                          <strong className="text-cyan-300">{(stats.revenueByDay?.at(-1)?.revenue || 0).toLocaleString('vi-VN')}đ</strong>
-                        </div>
-                        <div className="flex items-center justify-between rounded-lg border border-cyan-900 bg-[#0c1424] px-3 py-2">
-                          <span>Đơn chờ xử lý</span>
-                          <strong className="text-amber-300">{stats.pendingOrders || 0}</strong>
-                        </div>
-                        <div className="flex items-center justify-between rounded-lg border border-cyan-900 bg-[#0c1424] px-3 py-2">
-                          <span>Đơn hủy / thất bại</span>
-                          <strong className="text-rose-300">{stats.cancelledOrders || 0}</strong>
-                        </div>
-                        <div className="flex items-center justify-between rounded-lg border border-cyan-900 bg-[#0c1424] px-3 py-2">
-                          <span>Khoảng thời gian</span>
-                          <strong className="text-white">{new Date(stats.periodStart).toLocaleDateString('vi-VN')} - {new Date(stats.periodEnd).toLocaleDateString('vi-VN')}</strong>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="grid gap-4 lg:grid-cols-2">
-                    <div className="overflow-hidden rounded-xl border border-cyan-950 bg-[#111a2e]">
-                      <h3 className="border-b border-cyan-950 p-4 font-bold text-cyan-300">Top 10 linh kiện bán chạy nhất</h3>
-                      {(stats.topSellingComponents || []).length > 0 ? (
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-left text-[10px]">
-                            <thead className="bg-[#0c1424] text-slate-400"><tr><th className="px-3 py-2">#</th><th className="px-3 py-2">Linh kiện</th><th className="px-3 py-2">Danh mục</th><th className="px-3 py-2">SL</th><th className="px-3 py-2">Doanh thu</th></tr></thead>
-                            <tbody>{stats.topSellingComponents.map((item, index) => (
-                              <tr key={item.productId} className="border-t border-cyan-950 text-slate-300">
-                                <td className="px-3 py-2 font-bold text-cyan-300">{index + 1}</td>
-                                <td className="px-3 py-2">{item.productName}</td>
-                                <td className="px-3 py-2">{item.categoryName}</td>
-                                <td className="px-3 py-2">{item.unitsSold}</td>
-                                <td className="px-3 py-2">{Number(item.revenue || 0).toLocaleString('vi-VN')}đ</td>
-                              </tr>
-                            ))}</tbody>
-                          </table>
-                        </div>
-                      ) : <p className="p-4 text-[10px] text-slate-400">Chưa có dữ liệu bán hàng trong kỳ.</p>}
-                    </div>
-
-                    <div className="rounded-xl border border-cyan-950 bg-[#111a2e] p-4">
-                      <h3 className="mb-4 font-bold text-cyan-300">Xu hướng cấu hình PC được lưu</h3>
-                      {(stats.pcBuildTrends || []).length > 0 ? (
-                        <div className="space-y-3">
-                          {stats.pcBuildTrends.map((item, index) => {
-                            const maxBuilds = Math.max(...stats.pcBuildTrends.map(build => build.configurations), 1);
-                            const barWidth = Math.max(5, Number(item.configurations || 0) / maxBuilds * 100);
-                            return (
-                              <div key={item.purpose}>
-                                <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-slate-300">
-                                  <span>{REPORT_PURPOSE_LABELS[item.purpose] || item.purpose}</span>
-                                  <span>{item.configurations} cấu hình · {Number(item.averageConfigurationPrice || 0).toLocaleString('vi-VN')}đ TB</span>
-                                </div>
-                                <div className="h-2 rounded-full bg-slate-800">
-                                  <div className="h-2 rounded-full" style={{ width: `${barWidth}%`, backgroundColor: REPORT_COLORS[index % REPORT_COLORS.length] }} />
-                                </div>
-                                <p className="mt-1 text-[9px] text-slate-500">Tương thích: {item.compatibleConfigurations}/{item.configurations}</p>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : <p className="text-[10px] text-slate-400">Chưa có cấu hình PC được lưu trong kỳ này.</p>}
-                    </div>
-                  </div>
-                </div>
-              )}
+                  <AdminReportDashboard
+                    stats={stats}
+                    categories={categories}
+                    statsPreset={statsPreset}
+                    statsFromDate={statsFromDate}
+                    statsToDate={statsToDate}
+                    statsCategoryId={statsCategoryId}
+                    reportExporting={reportExporting}
+                    onPresetChange={setRevenuePreset}
+                    onFromDateChange={value => {
+                      setStatsPreset('custom');
+                      setStatsFromDate(value);
+                    }}
+                    onToDateChange={value => {
+                      setStatsPreset('custom');
+                      setStatsToDate(value);
+                    }}
+                    onCategoryChange={setStatsCategoryId}
+                    onApply={() => loadTab('stats')}
+                    onExport={handleExportRevenueReport}
+                    onPreviewDocument={(orderId, documentType) => setDocumentOrder({ orderId, documentType })}
+                  />
+                )}
 
               {tab === 'order-requests' && (
                 <section className="space-y-3">
