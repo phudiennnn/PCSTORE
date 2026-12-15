@@ -1,15 +1,11 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.DataProtection;
-using Microsoft.Extensions.Options;
-using PCStore.Core.Ai;
 using PCStore.Core.Entities;
 using PCStore.Core.Enums;
 using PCStore.Infrastructure.Data;
+using PCStore.Infrastructure.Migrations;
 using PCStore.API.Services;
-using PCStore.API.Services.Ai;
-using PCStore.API.Services.Faq;
-using PCStore.API.Services.Chat;
 using PCStore.API.DTOs;
 using System.Net;
 using System.Net.Mail;
@@ -24,12 +20,19 @@ var databaseConnectionProvider = new DatabaseConnectionProvider(builder.Configur
 builder.Services.AddSingleton(databaseConnectionProvider);
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(databaseConnectionProvider.ConnectionString));
-builder.Services.AddDataProtection();
+var keyProtection = builder.Services.AddDataProtection();
+if (databaseConnectionProvider.IsManaged)
+{
+    builder.Services.AddDbContext<HostedDataProtectionContext>(options =>
+        options.UseNpgsql(databaseConnectionProvider.ConnectionString));
+    keyProtection.SetApplicationName("PCSTORE").PersistKeysToDbContext<HostedDataProtectionContext>();
+}
+if (int.TryParse(builder.Configuration["PORT"], out var port) && port is > 0 and <= 65535)
+    builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 builder.Services.AddSignalR();
 builder.Services.AddHttpClient();
-builder.Services.AddPcStoreAi(builder.Configuration);
-builder.Services.AddPcStoreFaq(builder.Configuration);
-builder.Services.AddPcStoreChat(builder.Configuration);
+builder.Services.AddHttpClient<GeminiClient>()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddSingleton<OrderStatusEmailQueue>();
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<OrderStatusEmailQueue>());
 builder.Services.AddSingleton<DatabaseBackupService>();
@@ -46,10 +49,11 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+if (app.Environment.WebRootFileProvider.GetFileInfo("index.html").Exists)
+    app.UseStaticFiles();
 
 // ĐẶT UseCors NGAY ĐẦU TIÊN SAU KHI BUILD APP
 app.UseCors("AllowAll");
-app.UseRateLimiter();
 app.MapHub<OrderNotificationsHub>("/hubs/orders");
 app.Use(async (httpContext, next) =>
 {
@@ -97,6 +101,12 @@ app.Use(async (httpContext, next) =>
 });
 app.Use(async (httpContext, next) =>
 {
+    if (httpContext.Request.Path.Equals("/healthz", StringComparison.OrdinalIgnoreCase))
+    {
+        await next();
+        return;
+    }
+
     var requestContext = httpContext.RequestServices.GetRequiredService<AppDbContext>();
     var initialAuditEntries = requestContext.ChangeTracker.Entries<AuditLog>()
         .Select(entry => entry.Entity)
@@ -221,7 +231,7 @@ app.Use(async (httpContext, next) =>
     }
 
     var (module, action) = requirement.Value;
-    if (module is "auditlogs" or "faqs" or "aisettings" && user.Role != UserRole.Admin)
+    if (module == "auditlogs" && user.Role != UserRole.Admin)
     {
         httpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
         return;
@@ -244,6 +254,7 @@ app.Use(async (httpContext, next) =>
     await next();
 });
 
+if (!databaseConnectionProvider.IsManaged)
 try
 {
     var bootstrapConnectionString = databaseConnectionProvider.ConnectionString;
@@ -280,6 +291,9 @@ using (var scope = app.Services.CreateScope())
     try
     {
         await context.Database.EnsureCreatedAsync();
+        if (databaseConnectionProvider.IsManaged)
+            await context.Database.ExecuteSqlRawAsync(HostedDataProtectionContext.CreateTableSql);
+        await CustomerCartMigration.ApplyAsync(context);
         await context.Database.ExecuteSqlRawAsync(@"
             ALTER TABLE ""Users"" ADD COLUMN IF NOT EXISTS ""Address"" text;
             ALTER TABLE ""Users"" ADD COLUMN IF NOT EXISTS ""IsActive"" boolean DEFAULT true;
@@ -394,80 +408,17 @@ using (var scope = app.Services.CreateScope())
             CREATE INDEX IF NOT EXISTS ""IX_Orders_CreatedAt_Status"" ON ""Orders"" (""CreatedAt"", ""Status"");
             CREATE INDEX IF NOT EXISTS ""IX_PcBuilds_CreatedAt_Purpose"" ON ""PcBuilds"" (""CreatedAt"", ""Purpose"");
         ");
-        await context.Database.ExecuteSqlRawAsync("""
-            CREATE TABLE IF NOT EXISTS "AiProviderSettings" (
-                "Id" serial PRIMARY KEY,
-                "ProviderName" varchar(20) NOT NULL,
-                "BaseUrl" varchar(300) NOT NULL,
-                "ModelName" varchar(120) NOT NULL,
-                "FallbackModelNames" text NOT NULL DEFAULT '[]',
-                "ApiVersion" varchar(30),
-                "ProtectedApiKey" text,
-                "KeepAlive" varchar(20),
-                "NumCtx" integer,
-                "TimeoutSeconds" integer NOT NULL,
-                "ConnectTimeoutSeconds" integer NOT NULL,
-                "Temperature" numeric(4,2),
-                "MaxOutputTokens" integer,
-                "IsEnabled" boolean NOT NULL DEFAULT TRUE,
-                "IsMaintenanceMode" boolean NOT NULL DEFAULT FALSE,
-                "UpdatedAt" timestamp with time zone NOT NULL DEFAULT NOW()
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS "IX_AiProviderSettings_ProviderName" ON "AiProviderSettings" ("ProviderName");
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "ConnectTimeoutSeconds" integer NOT NULL DEFAULT 3;
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "FallbackModelNames" text NOT NULL DEFAULT '[]';
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "ApiVersion" varchar(30);
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "ProtectedApiKey" text;
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "KeepAlive" varchar(20);
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "NumCtx" integer;
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "Temperature" numeric(4,2);
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "MaxOutputTokens" integer;
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "IsEnabled" boolean NOT NULL DEFAULT TRUE;
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "IsMaintenanceMode" boolean NOT NULL DEFAULT FALSE;
-            ALTER TABLE "AiProviderSettings" ADD COLUMN IF NOT EXISTS "UpdatedAt" timestamp with time zone NOT NULL DEFAULT NOW();
-            CREATE TABLE IF NOT EXISTS "AiRequestLog" (
-                "Id" bigserial PRIMARY KEY,
-                "Provider" varchar(20) NOT NULL,
-                "Intent" varchar(40) NOT NULL,
-                "LatencyMilliseconds" integer NOT NULL,
-                "IsSuccess" boolean NOT NULL,
-                "FailoverReason" varchar(300),
-                "CreatedAt" timestamp with time zone NOT NULL DEFAULT NOW()
-            );
-            CREATE INDEX IF NOT EXISTS "IX_AiRequestLog_CreatedAt" ON "AiRequestLog" ("CreatedAt");
-            ALTER TABLE "AiRequestLog" ADD COLUMN IF NOT EXISTS "TimeToFirstTokenMilliseconds" integer;
-            ALTER TABLE "AiRequestLog" ADD COLUMN IF NOT EXISTS "FaqHit" boolean NOT NULL DEFAULT FALSE;
-            CREATE TABLE IF NOT EXISTS "Faq" (
-                "Id" serial PRIMARY KEY,
-                "Category" varchar(80) NOT NULL,
-                "Question" varchar(300) NOT NULL,
-                "Answer" varchar(2000) NOT NULL,
-                "Keywords" varchar(800) NOT NULL,
-                "Priority" integer NOT NULL DEFAULT 0,
-                "IsActive" boolean NOT NULL DEFAULT TRUE,
-                "UpdatedAt" timestamp with time zone NOT NULL DEFAULT NOW()
-            );
-            CREATE INDEX IF NOT EXISTS "IX_Faq_Category_IsActive" ON "Faq" ("Category", "IsActive");
-            """);
-        await DbInitializer.SeedAsync(context);
-        await FaqSeeder.SeedAsync(
-            context,
-            scope.ServiceProvider.GetRequiredService<IOptions<FaqOptions>>().Value,
-            app.Environment.ContentRootPath,
-            scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(FaqSeeder)),
-            CancellationToken.None);
-        await AiProviderSettingsSeeder.SeedAsync(
-            context,
-            scope.ServiceProvider.GetRequiredService<IOptions<AiOptions>>().Value,
-            scope.ServiceProvider.GetRequiredService<IDataProtectionProvider>(),
-            scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(AiProviderSettingsSeeder)),
-            CancellationToken.None);
+        await context.Database.ExecuteSqlRawAsync(DeliveryConfirmationMigration.Sql);
+        if (!app.Environment.IsDevelopment())
+            await HostedAccountBootstrap.EnsureAccountsAsync(context, app.Configuration);
+        await DbInitializer.SeedAsync(context, seedDemoAccounts: app.Environment.IsDevelopment());
         await InitializeCategoryAndBrandCatalogAsync(context);
         await InitializeRolePermissionsAsync(context);
         Console.WriteLine("--> [DATABASE] Seed Data hoàn tất!");
     }
     catch (Exception ex)
     {
+        if (!app.Environment.IsDevelopment()) throw;
         Console.WriteLine($"--> [DATABASE ERROR]: {ex.Message}");
     }
 }
@@ -732,7 +683,7 @@ app.MapGet("/api/auth/permissions", async Task<IResult> (
     var granted = user.Role == UserRole.Admin
         ? RolePermissionCatalog.Modules
             .SelectMany(module => RolePermissionCatalog.Actions.Select(action =>
-                new RolePermissionResponse(module.Key, action.Key, true)))
+                new RolePermissionResponse(module.Key, action.Key, RolePermissionCatalog.IsAllowedByDefault(user.Role, module.Key, action.Key))))
             .ToList()
         : await context.RolePermissions.AsNoTracking()
             .Where(permission => permission.Role == user.Role && permission.IsAllowed)
@@ -750,11 +701,13 @@ app.MapGet("/api/auth/permissions", async Task<IResult> (
 // ==========================================================
 
 // Lấy thông tin hồ sơ
-app.MapGet("/api/users/profile/{id:int}", async (AppDbContext context, int id) =>
+app.MapGet("/api/users/profile/{id:int}", async (AppDbContext context, HttpContext httpContext,
+    IDataProtectionProvider dataProtectionProvider, int id, CancellationToken cancellationToken) =>
 {
-    var user = await context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == id);
-    if (user == null)
-        return Results.NotFound(new { message = "Không tìm thấy người dùng." });
+    httpContext.Response.Headers.CacheControl = "no-store";
+    var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    if (user is null) return Results.Unauthorized();
+    if (user.Id != id) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
     return Results.Ok(new
     {
@@ -771,8 +724,14 @@ app.MapGet("/api/users/profile/{id:int}", async (AppDbContext context, int id) =
 });
 
 // Cập nhật thông tin cá nhân (Họ tên, SĐT, Địa chỉ)
-app.MapPut("/api/users/profile/{id:int}", async (AppDbContext context, int id, UpdateProfileInfoDto dto) =>
+app.MapPut("/api/users/profile/{id:int}", async (AppDbContext context, HttpContext httpContext,
+    IDataProtectionProvider dataProtectionProvider, int id, UpdateProfileInfoDto dto, CancellationToken cancellationToken) =>
 {
+    httpContext.Response.Headers.CacheControl = "no-store";
+    var actor = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    if (actor is null) return Results.Unauthorized();
+    if (actor.Id != id) return Results.StatusCode(StatusCodes.Status403Forbidden);
+
     try
     {
         var user = await context.Users.FirstOrDefaultAsync(u => u.Id == id);
@@ -877,8 +836,13 @@ app.MapGet("/api/products/compare", async (AppDbContext context, string ids) =>
     return Results.Ok(products);
 });
 // Đổi mật khẩu
-app.MapPost("/api/users/change-password/{id:int}", async (AppDbContext context, int id, ChangePasswordDto dto) =>
+app.MapPost("/api/users/change-password/{id:int}", async (AppDbContext context, HttpContext httpContext,
+    IDataProtectionProvider dataProtectionProvider, int id, ChangePasswordDto dto, CancellationToken cancellationToken) =>
 {
+    var actor = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    if (actor is null) return Results.Unauthorized();
+    if (actor.Id != id) return Results.StatusCode(StatusCodes.Status403Forbidden);
+
     try
     {
         if (string.IsNullOrWhiteSpace(dto.CurrentPassword) || string.IsNullOrWhiteSpace(dto.NewPassword))
@@ -1114,11 +1078,17 @@ app.MapGet("/api/products/{id:int}/reviews/{reviewId:int}", async (
 
 app.MapPost("/api/products/{id:int}/reviews", async (
     AppDbContext context,
+    HttpContext httpContext,
+    IDataProtectionProvider dataProtectionProvider,
     ILogger<Program> logger,
     int id,
     CreateReviewDto dto,
     CancellationToken cancellationToken) =>
 {
+    var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    if (user is null) return Results.Unauthorized();
+    if (user.Role != UserRole.Customer || user.Id != dto.UserId) return Results.StatusCode(StatusCodes.Status403Forbidden);
+
     if (dto.Rating < 1 || dto.Rating > 5)
         return Results.BadRequest(new { message = "Đánh giá phải từ 1 đến 5 sao." });
     if (dto.OrderId <= 0)
@@ -1134,9 +1104,6 @@ app.MapPost("/api/products/{id:int}/reviews", async (
 
     var product = await context.Products.FindAsync([id], cancellationToken);
     if (product == null) return Results.NotFound(new { message = "Không tìm thấy sản phẩm." });
-    var user = await context.Users.FindAsync([dto.UserId], cancellationToken);
-    if (user == null) return Results.NotFound(new { message = "Không tìm thấy người dùng." });
-
     var eligibleOrder = await context.Orders
         .AsNoTracking()
         .AnyAsync(order => order.Id == dto.OrderId
@@ -1178,17 +1145,44 @@ app.MapPost("/api/products/{id:int}/reviews", async (
 // ==========================================================
 // 8. API ORDERS (US12-14, US16-18, US25)
 // ==========================================================
+app.MapGet("/api/cart", async Task<IResult> (
+    AppDbContext context, HttpContext httpContext, IDataProtectionProvider dataProtectionProvider, CancellationToken cancellationToken) =>
+{
+    httpContext.Response.Headers.CacheControl = "no-store";
+    var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    if (user is null) return Results.Unauthorized();
+    if (user.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
+    return Results.Ok(new { userId = user.Id, items = await ReadCartAsync(context, user.Id, cancellationToken) });
+});
+
+app.MapPost("/api/cart/items", (AppDbContext context, HttpContext httpContext, IDataProtectionProvider dataProtectionProvider,
+    CartAddRequest request, CancellationToken cancellationToken) =>
+    ChangeCartAsync(context, httpContext, dataProtectionProvider, request.Items, true, cancellationToken));
+
+app.MapPut("/api/cart/items/{productId:int}", (AppDbContext context, HttpContext httpContext, IDataProtectionProvider dataProtectionProvider,
+    int productId, CartQuantityRequest request, CancellationToken cancellationToken) =>
+    ChangeCartAsync(context, httpContext, dataProtectionProvider,
+        request.Quantity is int quantity ? [new OrderItemDto { ProductId = productId, Quantity = quantity }] : null,
+        false, cancellationToken));
+
 app.MapPost("/api/orders", async (
     AppDbContext context,
+    HttpContext httpContext,
+    IDataProtectionProvider dataProtectionProvider,
     CreateOrderDto dto,
     IConfiguration configuration,
     ILogger<Program> logger,
     IHubContext<OrderNotificationsHub> orderNotifications,
     CancellationToken cancellationToken) =>
 {
+    httpContext.Response.Headers.CacheControl = "no-store";
+    var customer = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    if (customer is null && httpContext.Request.Headers.ContainsKey("Authorization")) return Results.Unauthorized();
+    if (customer is not null && customer.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
+
     if (dto.Items is null || dto.Items.Count == 0)
         return Results.BadRequest(new { message = "Giỏ hàng trống." });
-    if (dto.Items.Any(item => item.ProductId <= 0 || item.Quantity <= 0)
+    if (dto.Items.Any(item => item is null || item.ProductId <= 0 || item.Quantity <= 0)
         || dto.Items.Select(item => item.ProductId).Distinct().Count() != dto.Items.Count)
         return Results.BadRequest(new { message = "Danh sách sản phẩm hoặc số lượng không hợp lệ." });
     if (string.IsNullOrWhiteSpace(dto.ReceiverName)
@@ -1201,6 +1195,16 @@ app.MapPost("/api/orders", async (
 
     var productIds = dto.Items.Select(i => i.ProductId).ToList();
     await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+    var purchasedCartItems = new Dictionary<int, CartItem>();
+    if (customer is not null)
+    {
+        if (!await LockCustomerCartAsync(context, customer.Id, cancellationToken)) return Results.Unauthorized();
+        purchasedCartItems = await context.CartItems
+            .Where(item => item.UserId == customer.Id && productIds.Contains(item.ProductId))
+            .ToDictionaryAsync(item => item.ProductId, cancellationToken);
+        if (dto.Items.Any(item => !purchasedCartItems.TryGetValue(item.ProductId, out var ownedItem) || ownedItem.Quantity < item.Quantity))
+            return Results.Conflict(new { message = "Giỏ hàng đã thay đổi. Vui lòng kiểm tra lại trước khi đặt đơn." });
+    }
     var pricingTime = DateTimeOffset.UtcNow;
     var products = await context.Products
         .Include(product => product.Category)
@@ -1268,6 +1272,23 @@ app.MapPost("/api/orders", async (
         }
 
         discountAmount = CalculateVoucherDiscount(appliedVoucher, subtotal);
+    }
+
+    total = subtotal - discountAmount;
+    if (dto.ExpectedTotal.HasValue && total != dto.ExpectedTotal.Value)
+    {
+        await transaction.RollbackAsync(cancellationToken);
+        return Results.Conflict(new
+        {
+            message = "Giá hoặc mức giảm đã thay đổi. Vui lòng kiểm tra lại giỏ hàng trước khi đặt đơn.",
+            subtotal,
+            discountAmount,
+            totalAmount = total,
+        });
+    }
+
+    if (appliedVoucher is not null)
+    {
         appliedVoucher.UsageCount++;
         appliedVoucher.UpdatedAt = pricingTime;
         context.AuditLogs.Add(new AuditLog
@@ -1281,7 +1302,6 @@ app.MapPost("/api/orders", async (
         });
     }
 
-    total = subtotal - discountAmount;
     var order = new Order
     {
         OrderCode = $"ORD-{DateTime.UtcNow:yyyy}-{Guid.NewGuid():N}"[..21].ToUpperInvariant(),
@@ -1296,7 +1316,7 @@ app.MapPost("/api/orders", async (
         PaymentMethod = "COD",
         IsPaid = false,
         InventoryReserved = false,
-        UserId = dto.UserId,
+        UserId = customer?.Id,
         OrderDetails = details,
         StatusHistory =
         [
@@ -1308,7 +1328,14 @@ app.MapPost("/api/orders", async (
         ]
     };
     context.Orders.Add(order);
+    foreach (var item in dto.Items)
+    {
+        if (!purchasedCartItems.TryGetValue(item.ProductId, out var ownedItem)) continue;
+        if (ownedItem.Quantity == item.Quantity) context.CartItems.Remove(ownedItem);
+        else ownedItem.Quantity -= item.Quantity;
+    }
     await context.SaveChangesAsync(cancellationToken);
+    var remainingCart = customer is null ? null : await ReadCartAsync(context, customer.Id, cancellationToken);
     await transaction.CommitAsync(cancellationToken);
 
     try
@@ -1342,6 +1369,7 @@ app.MapPost("/api/orders", async (
         subtotal,
         discountAmount,
         voucherCode = appliedVoucher?.Code,
+        cart = customer is null ? null : new { userId = customer.Id, items = remainingCart },
         shippingFee = 0m,
         paymentMethod = order.PaymentMethod,
         status = order.Status.ToString(),
@@ -1404,6 +1432,7 @@ app.MapGet("/api/orders/user/{userId:int}", async (
                 trackingNumber = h.TrackingNumber,
                 carrier = h.Carrier,
                 changedByName = h.ChangedByName,
+                deliveryConfirmationSource = h.DeliveryConfirmationSource,
                 note = h.Note
             }).ToList()
         }).ToListAsync(cancellationToken);
@@ -1463,6 +1492,7 @@ app.MapGet("/api/orders/user/{userId:int}/{orderId:int}", async (
                 trackingNumber = h.TrackingNumber,
                 carrier = h.Carrier,
                 changedByName = h.ChangedByName,
+                deliveryConfirmationSource = h.DeliveryConfirmationSource,
                 note = h.Note
             }).ToList()
         })
@@ -1870,7 +1900,10 @@ app.MapPost("/api/admin/order-requests/{requestId:int}/review", async Task<IResu
 
         var claimed = await context.Orders
             .Where(current => current.Id == order.Id && current.Status == order.Status)
-            .ExecuteUpdateAsync(updates => updates.SetProperty(current => current.Status, newStatus.Value), cancellationToken);
+            .ExecuteUpdateAsync(updates => updates
+                .SetProperty(current => current.Status, newStatus.Value)
+                .SetProperty(current => current.IsPaid, current => newStatus.Value == OrderStatus.Refunded ? false : current.IsPaid),
+                cancellationToken);
         if (claimed == 0)
             return Results.Conflict(new { message = "Đơn hàng vừa được cập nhật. Yêu cầu chưa được xử lý." });
         order.Status = newStatus.Value;
@@ -1972,6 +2005,7 @@ app.MapGet("/api/orders", async (
     HttpContext httpContext,
     IDataProtectionProvider dataProtectionProvider,
     string? status,
+    bool? pendingCod,
     CancellationToken cancellationToken) =>
 {
     var staffUser = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
@@ -1979,6 +2013,14 @@ app.MapGet("/api/orders", async (
     if (staffUser.Role is not (UserRole.Staff or UserRole.Manager or UserRole.Admin))
         return Results.StatusCode(StatusCodes.Status403Forbidden);
     var query = context.Orders.Include(o => o.User).Include(o => o.OrderDetails).Include(o => o.StatusHistory).AsNoTracking();
+    if (pendingCod == true)
+    {
+        if (staffUser.Role is not (UserRole.Staff or UserRole.Manager)
+            || !await context.RolePermissions.AsNoTracking().AnyAsync(permission => permission.Role == staffUser.Role
+                && permission.Module == "cod" && permission.Action == "update" && permission.IsAllowed, cancellationToken))
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        query = query.Where(order => order.Status == OrderStatus.Completed && order.PaymentMethod == "COD" && !order.IsPaid);
+    }
     if (!string.IsNullOrWhiteSpace(status))
     {
         if (!Enum.TryParse<OrderStatus>(status, true, out var requestedStatus) || !Enum.IsDefined(requestedStatus))
@@ -1993,6 +2035,8 @@ app.MapGet("/api/orders", async (
         totalAmount = o.TotalAmount,
         voucherCode = o.VoucherCode,
         discountAmount = o.DiscountAmount,
+        isPaid = o.IsPaid,
+        paymentMethod = o.PaymentMethod,
         status = o.Status.ToString(),
         receiverName = o.ReceiverName,
         receiverPhone = o.ReceiverPhone,
@@ -2016,6 +2060,7 @@ app.MapGet("/api/orders", async (
             trackingNumber = history.TrackingNumber,
             carrier = history.Carrier,
             changedByName = history.ChangedByName,
+            deliveryConfirmationSource = history.DeliveryConfirmationSource,
             note = history.Note
         }).ToList(),
         actionRequests = o.ActionRequests.OrderBy(request => request.RequestedAt).Select(request => new
@@ -2191,6 +2236,28 @@ app.MapPut("/api/orders/{id:int}/status", async (
     if (staffUser is null) return Results.Unauthorized();
     if (staffUser.Role is not (UserRole.Staff or UserRole.Manager or UserRole.Admin))
         return Results.StatusCode(StatusCodes.Status403Forbidden);
+    if (!Enum.TryParse<OrderStatus>(dto.Status, true, out var newStatus) || !Enum.IsDefined(newStatus))
+        return Results.BadRequest(new { message = "Trạng thái không hợp lệ." });
+
+    var confirmationSource = dto.DeliveryConfirmationSource?.Trim();
+    if (newStatus == OrderStatus.Completed)
+    {
+        if (staffUser.Role is not (UserRole.Staff or UserRole.Manager)
+            || !await context.RolePermissions.AsNoTracking().AnyAsync(permission => permission.Role == staffUser.Role
+                && permission.Module == "delivery" && permission.Action == "update" && permission.IsAllowed, cancellationToken))
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+        if (confirmationSource is not ("CarrierTracking" or "CustomerConfirmation" or "Simulation"))
+            return Results.BadRequest(new { message = "Chọn nguồn xác nhận giao hàng hợp lệ." });
+        if (confirmationSource == "Simulation" && !app.Environment.IsDevelopment())
+            return Results.BadRequest(new { message = "Mô phỏng chỉ dùng trong môi trường phát triển." });
+        if (confirmationSource == "CustomerConfirmation" && string.IsNullOrWhiteSpace(dto.Note))
+            return Results.BadRequest(new { message = "Ghi rõ cách người nhận xác nhận, ví dụ thời điểm và kênh liên hệ." });
+    }
+    else if (!string.IsNullOrEmpty(confirmationSource))
+    {
+        return Results.BadRequest(new { message = "Chỉ nhập nguồn xác nhận khi ghi nhận đã giao." });
+    }
     await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
     var order = await context.Orders
         .Include(current => current.StatusHistory)
@@ -2199,8 +2266,6 @@ app.MapPut("/api/orders/{id:int}/status", async (
         .Include(current => current.User)
         .FirstOrDefaultAsync(current => current.Id == id, cancellationToken);
     if (order == null) return Results.NotFound(new { message = "Không tìm thấy đơn hàng." });
-    if (!Enum.TryParse<OrderStatus>(dto.Status, true, out var newStatus) || !Enum.IsDefined(newStatus))
-        return Results.BadRequest(new { message = "Trạng thái không hợp lệ." });
     if (!IsValidOrderTransition(order.Status, newStatus))
         return Results.Conflict(new { message = $"Không thể chuyển trạng thái từ '{order.Status}' sang '{newStatus}'. Vui lòng đi đúng tiến trình xử lý đơn." });
     if (newStatus == OrderStatus.Cancelled)
@@ -2221,12 +2286,17 @@ app.MapPut("/api/orders/{id:int}/status", async (
         return Results.BadRequest(new { message = "Tên đơn vị vận chuyển không được vượt quá 100 ký tự." });
     if ((dto.Note?.Trim().Length ?? 0) > 500)
         return Results.BadRequest(new { message = "Ghi chú không được vượt quá 500 ký tự." });
-    if (string.IsNullOrWhiteSpace(dto.ChangedByName) || dto.ChangedByName.Trim().Length > 150)
+    if (newStatus != OrderStatus.Completed && (string.IsNullOrWhiteSpace(dto.ChangedByName) || dto.ChangedByName.Trim().Length > 150))
         return Results.BadRequest(new { message = "Thiếu thông tin nhân viên thực hiện cập nhật." });
+    if (confirmationSource == "CarrierTracking" && !order.StatusHistory.Any(history => history.Status == OrderStatus.Shipping
+        && !string.IsNullOrWhiteSpace(history.Carrier) && !string.IsNullOrWhiteSpace(history.TrackingNumber)))
+        return Results.BadRequest(new { message = "Đơn chưa có thông tin vận đơn. Hãy xác minh trực tiếp với người nhận nếu phù hợp." });
+    if (confirmationSource == "Simulation")
+        return Results.Ok(new { simulated = true, status = order.Status.ToString(), message = "Mô phỏng thành công. Đơn hàng vẫn đang giao." });
 
     var trackingNumber = string.IsNullOrWhiteSpace(dto.TrackingNumber) ? null : dto.TrackingNumber.Trim();
     var carrier = string.IsNullOrWhiteSpace(dto.Carrier) ? null : dto.Carrier.Trim();
-    var changedByName = dto.ChangedByName.Trim();
+    var changedByName = newStatus == OrderStatus.Completed ? staffUser.FullName : dto.ChangedByName!.Trim();
     var note = string.IsNullOrWhiteSpace(dto.Note) ? null : dto.Note.Trim();
     var originalStatus = order.Status;
     var claimed = await context.Orders
@@ -2258,7 +2328,6 @@ app.MapPut("/api/orders/{id:int}/status", async (
         order.InventoryReserved = false;
     }
     order.Status = newStatus;
-    if (newStatus == OrderStatus.Completed) order.IsPaid = true;
     order.StatusHistory.Add(new OrderStatusHistory
     {
         Status = newStatus,
@@ -2266,6 +2335,7 @@ app.MapPut("/api/orders/{id:int}/status", async (
         TrackingNumber = trackingNumber,
         Carrier = carrier,
         ChangedByName = changedByName,
+        DeliveryConfirmationSource = confirmationSource,
         Note = note
     });
     context.AuditLogs.Add(new AuditLog
@@ -2282,6 +2352,7 @@ app.MapPut("/api/orders/{id:int}/status", async (
             to = newStatus.ToString(),
             carrier,
             trackingNumber,
+            deliveryConfirmationSource = confirmationSource,
             note,
             order.InventoryReserved
         }),
@@ -2331,15 +2402,77 @@ app.MapPut("/api/orders/{id:int}/status", async (
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status409Conflict);
 
+app.MapPost("/api/orders/{id:int}/cod-reconciliation", async Task<IResult> (
+    AppDbContext context, HttpContext httpContext, IDataProtectionProvider dataProtectionProvider,
+    IHubContext<OrderNotificationsHub> notifications, ILogger<Program> logger,
+    int id, ReconcileCodDto dto, CancellationToken cancellationToken) =>
+{
+    var actor = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    if (actor is null) return Results.Unauthorized();
+    if (actor.Role is not (UserRole.Staff or UserRole.Manager)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    var reference = dto.Reference?.Trim();
+    if (string.IsNullOrEmpty(reference) || reference.Length > 150 || dto.Amount is null or < 0)
+        return Results.BadRequest(new { message = "Nhập số tiền COD thực nhận và mã hoặc chứng từ đối soát hợp lệ." });
+
+    await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+    var order = await context.Orders.AsNoTracking().Where(order => order.Id == id)
+        .Select(order => new { order.OrderCode, order.TotalAmount }).FirstOrDefaultAsync(cancellationToken);
+    if (order is null) return Results.NotFound(new { message = "Không tìm thấy đơn hàng." });
+    if (dto.Amount != order.TotalAmount)
+        return Results.Conflict(new { message = "Số tiền thực nhận chưa khớp tổng tiền COD. Vui lòng kiểm tra chứng từ." });
+
+    var updated = await context.Orders.Where(order => order.Id == id && order.Status == OrderStatus.Completed
+        && order.PaymentMethod == "COD" && !order.IsPaid && order.TotalAmount == dto.Amount)
+        .ExecuteUpdateAsync(update => update.SetProperty(order => order.IsPaid, true), cancellationToken);
+    if (updated == 0)
+        return Results.Conflict(new { message = "Chỉ đối soát được đơn COD đã giao và còn chờ đối soát." });
+
+    context.AuditLogs.Add(new AuditLog
+    {
+        Action = "RECONCILE_COD",
+        Module = "ORDERS",
+        PerformedBy = actor.Email,
+        Details = System.Text.Json.JsonSerializer.Serialize(new { orderId = id, order.OrderCode, amount = dto.Amount, reference }),
+        Timestamp = DateTime.UtcNow,
+    });
+    await context.SaveChangesAsync(cancellationToken);
+    await transaction.CommitAsync(cancellationToken);
+    try
+    {
+        await notifications.Clients.All.SendAsync("OrderStatusUpdated", new { receivedAt = DateTime.UtcNow }, cancellationToken);
+    }
+    catch (Exception exception)
+    {
+        logger.LogWarning(exception, "COD was reconciled for order {OrderId}, but realtime notification failed.", id);
+    }
+    return Results.Ok(new { message = "Đã đối soát tiền COD.", isPaid = true });
+});
+
 // ==========================================================
 // 9. API AI (US8, US11)
 // ==========================================================
-app.MapPost("/api/ai/build-recommendation", async (
+app.MapPost("/api/ai/build-recommendation", async Task<IResult> (
     AppDbContext context,
     HttpContext httpContext,
     IDataProtectionProvider dataProtectionProvider,
     BuildPcAiRequest request,
     CancellationToken cancellationToken) =>
+{
+    var result = await RecommendPcBuildAsync(context, httpContext, dataProtectionProvider, request, cancellationToken);
+    return result.InvalidRequest ? Results.BadRequest(result) : Results.Ok(result);
+})
+    .WithSummary("Tạo cấu hình PC theo ngân sách")
+    .WithDescription("Chọn linh kiện tương thích, còn hàng và có tổng giá hiện hành trong ngân sách.")
+    .Produces<BuildSuggestion>(StatusCodes.Status200OK)
+    .Produces<BuildSuggestion>(StatusCodes.Status400BadRequest);
+
+static async Task<BuildSuggestion> RecommendPcBuildAsync(
+    AppDbContext context,
+    HttpContext httpContext,
+    IDataProtectionProvider dataProtectionProvider,
+    BuildPcAiRequest request,
+    CancellationToken cancellationToken)
 {
     var allowedTypes = new HashSet<ComponentType>
     {
@@ -2352,21 +2485,21 @@ app.MapPost("/api/ai/build-recommendation", async (
     };
 
     if (request.Budget < 1_000_000m || request.Budget > 500_000_000m)
-        return Results.BadRequest(new { message = "Ngân sách phải từ 1 triệu đến 500 triệu đồng." });
+        return new(null, "Ngân sách phải từ 1 triệu đến 500 triệu đồng.", true);
     if (request.CategoryTypes is null || request.CategoryTypes.Count is < 1 or > 9)
-        return Results.BadRequest(new { message = "Vui lòng chọn từ 1 đến 9 loại linh kiện." });
+        return new(null, "Vui lòng chọn từ 1 đến 9 loại linh kiện.", true);
     if ((request.Notes?.Length ?? 0) > 500)
-        return Results.BadRequest(new { message = "Ghi chú không được vượt quá 500 ký tự." });
+        return new(null, "Ghi chú không được vượt quá 500 ký tự.", true);
     if (!supportedPurposes.Contains(request.Purpose ?? string.Empty))
-        return Results.BadRequest(new { message = "Mục đích sử dụng không hợp lệ." });
+        return new(null, "Mục đích sử dụng không hợp lệ.", true);
 
     var selectedTypes = new List<ComponentType>();
     foreach (var typeName in request.CategoryTypes)
     {
         if (!Enum.TryParse<ComponentType>(typeName, true, out var type) || !allowedTypes.Contains(type))
-            return Results.BadRequest(new { message = $"Loại linh kiện không được hỗ trợ: {typeName}." });
+            return new(null, $"Loại linh kiện không được hỗ trợ: {typeName}.", true);
         if (selectedTypes.Contains(type))
-            return Results.BadRequest(new { message = "Không thể chọn trùng loại linh kiện." });
+            return new(null, "Không thể chọn trùng loại linh kiện.", true);
         selectedTypes.Add(type);
     }
 
@@ -2397,11 +2530,7 @@ app.MapPost("/api/ai/build-recommendation", async (
         .Where(ramType => notes.Contains(ramType, StringComparison.OrdinalIgnoreCase))
         .ToHashSet(StringComparer.OrdinalIgnoreCase);
     if (requestedRamTypes.Count > 0 && !selectedTypes.Contains(ComponentType.RAM))
-        return Results.Ok(new
-        {
-            recommendation = (object?)null,
-            message = $"Bạn yêu cầu RAM {string.Join(" hoặc ", requestedRamTypes)}. Vui lòng chọn RAM trong mục linh kiện cần mua."
-        });
+        return new(null, $"Bạn yêu cầu RAM {string.Join(" hoặc ", requestedRamTypes)}. Vui lòng chọn RAM trong mục linh kiện cần mua.");
 
     bool SupportsRequestedRamType(Product product) =>
         requestedRamTypes.Count == 0
@@ -2477,23 +2606,11 @@ app.MapPost("/api/ai/build-recommendation", async (
     }
 
     var purpose = request.Purpose!.ToLowerInvariant();
-    double GetPurposeWeight(ComponentType type) => (purpose, type) switch
-    {
-        ("gaming", ComponentType.GPU) => 1.8,
-        ("gaming", ComponentType.CPU) => 1.35,
-        ("streaming", ComponentType.CPU) => 1.65,
-        ("streaming", ComponentType.GPU) => 1.45,
-        ("graphics", ComponentType.GPU) => 1.7,
-        ("graphics", ComponentType.CPU) => 1.4,
-        ("graphics", ComponentType.RAM) => 1.35,
-        ("office", ComponentType.CPU) => 1.35,
-        ("office", ComponentType.RAM) => 1.2,
-        ("office", ComponentType.SSD) => 1.25,
-        (_, ComponentType.GPU) => 1.45,
-        (_, ComponentType.CPU) => 1.3,
-        (_, ComponentType.RAM) => 1.15,
-        _ => 0.8
-    };
+    var profile = new PcBuildProfile(purpose, notes, request.Budget);
+    var needsIntegratedGraphics = !selectedTypes.Contains(ComponentType.GPU)
+        && selectedTypes.Contains(ComponentType.CPU)
+        && selectedTypes.Contains(ComponentType.Mainboard)
+        && selectedTypes.Contains(ComponentType.Case);
 
     var candidatesByType = new Dictionary<ComponentType, List<BuildCandidate>>();
     foreach (var type in selectedTypes)
@@ -2503,60 +2620,49 @@ app.MapPost("/api/ai/build-recommendation", async (
                 && product.Price > 0
                 && (type is not (ComponentType.RAM or ComponentType.Mainboard)
                     || SupportsRequestedRamType(product))
+                && (type != ComponentType.CPU || !needsIntegratedGraphics || PcBuildProfile.HasIntegratedGraphics(product))
+                && (!selectedTypes.Contains(ComponentType.GPU) || profile.MatchesWorkload(product, type))
                 && (!requestedBrands.TryGetValue(type, out var brands)
-                    || brands.Contains(product.Brand ?? string.Empty)))
+                    || brands.Any(brand => PcBuildProfile.MatchesBrand(product, type, brand))))
             .OrderBy(product => product.Price)
             .ToList();
         if (products.Count == 0)
-            return Results.Ok(new
-            {
-                recommendation = (object?)null,
-                message = requestedRamTypes.Count > 0 && type is (ComponentType.RAM or ComponentType.Mainboard)
+            return new(null, requestedRamTypes.Count > 0 && type is (ComponentType.RAM or ComponentType.Mainboard)
                     ? $"Không tìm được {type} còn hàng hỗ trợ RAM {string.Join(" hoặc ", requestedRamTypes)}. Hãy kiểm tra yêu cầu RAM hoặc thay đổi linh kiện cần mua."
                     : requestedBrands.TryGetValue(type, out var requested)
                         ? $"Hiện không có sản phẩm {type} thương hiệu {string.Join(" hoặc ", requested)} còn hàng."
-                        : $"Hiện không có sản phẩm {type} còn hàng."
-            });
+                        : $"Hiện không có sản phẩm {type} còn hàng.");
 
-        var metrics = products.Select(product => GetBuildMetric(product, type)).ToArray();
-        var minMetric = metrics.Min();
-        var maxMetric = metrics.Max();
-        var minPrice = products.Min(product => product.Price);
-        var maxPrice = products.Max(product => product.Price);
-        var weight = GetPurposeWeight(type);
-
-        candidatesByType[type] = products.Select((product, index) =>
-        {
-            var priceScore = maxPrice == minPrice
-                ? 1d
-                : (double)((product.Price - minPrice) / (maxPrice - minPrice));
-            var metricScore = maxMetric == minMetric
-                ? priceScore
-                : (metrics[index] - minMetric) / (maxMetric - minMetric);
-            return new BuildCandidate(product, weight * (priceScore * 0.55d + metricScore * 0.45d));
-        }).ToList();
+        candidatesByType[type] = products.Select(product => new BuildCandidate(product, profile.Score(product, type))).ToList();
     }
 
-    var maxAllowedPrice = decimal.Floor(request.Budget * 1.05m);
+    var maxAllowedPrice = request.Budget;
+    var physicalSpecs = inventory.ToDictionary(product => product.Id, GetPhysicalBuildSpecs);
+    PcPhysicalSpecs ReadPhysicalSpecs(Product product) => physicalSpecs[product.Id];
+    var minimumRemaining = selectedTypes.Sum(type => candidatesByType[type][0].Product.Price);
     var states = new List<BuildSearchState> { new([], 0m, 0d) };
     foreach (var type in selectedTypes)
     {
-        var groupedStates = new Dictionary<int, List<BuildSearchState>>();
+        cancellationToken.ThrowIfCancellationRequested();
+        minimumRemaining -= candidatesByType[type][0].Product.Price;
+        var groupedStates = new Dictionary<(int Budget, string? Socket, string? Memory), List<BuildSearchState>>();
         foreach (var state in states)
         {
             foreach (var candidate in candidatesByType[type])
             {
                 var total = state.TotalPrice + candidate.Product.Price;
-                if (total > maxAllowedPrice) continue;
+                if (total + minimumRemaining > maxAllowedPrice) break;
 
                 var parts = new Dictionary<ComponentType, Product>(state.Parts)
                 {
                     [type] = candidate.Product
                 };
-                if (!IsBuildCompatible(parts)) continue;
+                if (CheckPcBuildCompatibility(parts, ReadPhysicalSpecs).Count != 0) continue;
 
                 var nextState = new BuildSearchState(parts, total, state.Score + candidate.Score);
-                var bucket = (int)(total / maxAllowedPrice * 40m);
+                var platform = parts.GetValueOrDefault(ComponentType.Mainboard)?.TechnicalSpec
+                    ?? parts.GetValueOrDefault(ComponentType.CPU)?.TechnicalSpec;
+                var bucket = ((int)(total / maxAllowedPrice * 40m), platform?.Socket, platform?.RamType);
                 if (!groupedStates.TryGetValue(bucket, out var bucketStates))
                 {
                     bucketStates = [];
@@ -2568,49 +2674,36 @@ app.MapPost("/api/ai/build-recommendation", async (
 
         states = groupedStates.Values
             .SelectMany(bucketStates => bucketStates
-                .OrderByDescending(state => state.Score + (double)(state.TotalPrice / maxAllowedPrice) * 0.25d)
-                .ThenByDescending(state => state.TotalPrice)
-                .Take(12))
+                .OrderByDescending(state => state.Score)
+                .ThenBy(state => state.TotalPrice)
+                .Take(10))
             .ToList();
 
         if (states.Count == 0) break;
     }
 
+    var preferredSpend = profile.PreferredSpend;
     var bestBuild = states
         .Where(state => state.Parts.Count == selectedTypes.Count && state.TotalPrice <= maxAllowedPrice)
-        .OrderByDescending(state => state.Score + (double)(state.TotalPrice / maxAllowedPrice) * 0.25d)
-        .ThenByDescending(state => state.TotalPrice)
+        .OrderByDescending(state => state.TotalPrice >= preferredSpend)
+        .ThenByDescending(state => state.Score + (state.TotalPrice < preferredSpend
+            ? 0.25 * (double)(state.TotalPrice / preferredSpend) : 0))
+        .ThenBy(state => state.TotalPrice)
         .FirstOrDefault();
 
     if (bestBuild is null)
-        return Results.Ok(new
-        {
-            recommendation = (object?)null,
-            message = "Không tìm được cấu hình còn hàng, tương thích và nằm trong giới hạn ngân sách 105%. Hãy tăng ngân sách hoặc bỏ bớt linh kiện."
-        });
+        return new(null, "Chưa tìm được cấu hình tương thích, còn hàng trong ngân sách này. Bạn có thể tăng ngân sách hoặc chọn ít linh kiện hơn.");
 
     var items = selectedTypes.Select(type =>
     {
         var product = bestBuild.Parts[type];
-        return new
-        {
-            id = product.Id,
-            name = product.Name,
-            brand = product.Brand,
-            price = product.Price,
-            listPrice = listedPrices[product.Id],
-            promotionalPrice = product.PromotionalPrice,
-            promotionStartsAt = product.PromotionStartsAt,
-            promotionEndsAt = product.PromotionEndsAt,
-            stockQuantity = product.StockQuantity,
-            categoryType = type.ToString(),
-            categoryName = product.Category!.Name,
-            socket = product.TechnicalSpec?.Socket,
-            ramType = product.TechnicalSpec?.RamType,
-            tdpWattage = product.TechnicalSpec?.TdpWattage ?? 0,
-            recommendedPsu = product.TechnicalSpec?.RecommendedPsu ?? 0
-        };
+        return new BuildRecommendationItem(
+            product.Id, product.Sku, product.Name, product.Brand, product.ImageUrl, product.Price,
+            listedPrices[product.Id], product.PromotionalPrice, product.PromotionStartsAt, product.PromotionEndsAt,
+            product.StockQuantity, type.ToString(), product.Category!.Name, product.TechnicalSpec?.Socket,
+            product.TechnicalSpec?.RamType, product.TechnicalSpec?.TdpWattage ?? 0, product.TechnicalSpec?.RecommendedPsu ?? 0);
     }).ToList();
+    var totalPrice = items.Sum(item => item.LineTotal);
 
     var actor = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     context.AuditLogs.Add(new AuditLog
@@ -2628,73 +2721,138 @@ app.MapPost("/api/ai/build-recommendation", async (
             purpose = request.Purpose,
             requestedComponents = selectedTypes.Select(type => type.ToString()),
             notes = request.Notes,
-            selectedItems = items.Select(item => new { item.id, item.name, item.price }),
-            totalPrice = bestBuild.TotalPrice,
+            selectedItems = items.Select(item => new { id = item.Id, name = item.Name, price = item.Price }),
+            totalPrice,
         }),
         Timestamp = DateTime.UtcNow,
     });
     await context.SaveChangesAsync(cancellationToken);
 
-    return Results.Ok(new
-    {
-        recommendation = new
-        {
-            items,
-            totalPrice = bestBuild.TotalPrice,
-            budget = request.Budget,
-            maxAllowedPrice,
-            budgetUsagePercent = (double)(bestBuild.TotalPrice / request.Budget * 100m),
-            message = $"Đã chọn {items.Count} linh kiện còn hàng, ưu tiên {purpose switch
-            {
-                "gaming" => "chơi game",
-                "graphics" => "đồ họa và dựng phim",
-                "office" => "văn phòng, học tập",
-                "streaming" => "gaming và livestream",
-                _ => "nhu cầu đa dụng"
-            }}. Tổng tiền không vượt quá 105% ngân sách."
-        },
-        message = (string?)null
-    });
-})
-    .WithSummary("Tạo cấu hình PC theo ngân sách")
-    .WithDescription("Chọn linh kiện đang còn hàng theo mục đích và ghi chú thương hiệu; tổng giá được giới hạn ở mức tối đa 105% ngân sách.")
-    .Produces(StatusCodes.Status200OK)
-    .Produces(StatusCodes.Status400BadRequest);
+    var firmwareNote = PcBuildProfile.FirmwareNote(bestBuild.Parts.GetValueOrDefault(ComponentType.CPU),
+        bestBuild.Parts.GetValueOrDefault(ComponentType.Mainboard));
+    var budgetNote = totalPrice < preferredSpend
+        ? "Cấu hình phù hợp tìm được chưa đạt 95% ngân sách với các linh kiện đang có."
+        : null;
+    var message = string.Join(" ", new[] { profile.Priority, budgetNote, firmwareNote }.OfType<string>());
+    return new(new BuildRecommendation(items, totalPrice, request.Budget, maxAllowedPrice,
+        totalPrice / request.Budget * 100m, message), null);
+}
 
 app.MapPost("/api/ai/consult", async (
-    IAiOrchestrator orchestrator,
-    IFaqService faqService,
+    AppDbContext context,
+    HttpContext httpContext,
+    IDataProtectionProvider dataProtectionProvider,
+    GeminiClient gemini,
     AiConsultDto dto,
     CancellationToken cancellationToken) =>
 {
     var msg = dto.Message?.Trim() ?? "";
     if (msg.Length is 0 or > 4000)
         return Results.BadRequest(new { message = "Nội dung tư vấn phải có từ 1 đến 4000 ký tự." });
+    if (PcStoreChatScope.IsExplicitlyOutsideScope(msg))
+        return Results.Ok(new { response = PcStoreChatScope.Refusal, suggestedProducts = Array.Empty<int>() });
+    if (PcStoreChatScope.IsGreeting(msg))
+        return Results.Ok(new { response = PcStoreChatScope.Welcome, suggestedProducts = Array.Empty<int>(), buildContext = dto.BuildContext });
 
+    var buildContext = PcBuildChat.ReadRequest(msg, dto.BuildContext);
+    if (buildContext is not null)
+    {
+        if (buildContext.Budget is not (>= 1_000_000m and <= 500_000_000m))
+            return Results.Ok(new
+            {
+                response = "Bạn dự trù bao nhiêu cho bộ PC? Hãy nhập ngân sách từ 1 đến 500 triệu đồng, ví dụ 25 triệu.",
+                suggestedProducts = Array.Empty<int>(),
+                buildContext,
+            });
+
+        var profile = new PcBuildProfile(buildContext.Purpose ?? "general", buildContext.Notes ?? "", buildContext.Budget.Value);
+        var request = new BuildPcAiRequest(buildContext.Budget.Value, buildContext.Purpose,
+            profile.DefaultComponents(), buildContext.Notes);
+        var result = await RecommendPcBuildAsync(context, httpContext, dataProtectionProvider, request, cancellationToken);
+        return Results.Ok(new
+        {
+            response = result.Recommendation?.Message ?? result.Message,
+            recommendation = result.Recommendation,
+            suggestedProducts = result.Recommendation?.Items.Select(item => item.Id).ToArray() ?? [],
+            buildContext,
+        });
+    }
+    var aiSettings = await context.SystemSettings.AsNoTracking()
+        .Where(setting => setting.Key.StartsWith("system.ai."))
+        .ToDictionaryAsync(setting => setting.Key, setting => setting.Value, cancellationToken);
+    var apiKey = gemini.ResolveApiKey(aiSettings.GetValueOrDefault("system.ai.api-key"));
+    if (string.IsNullOrWhiteSpace(apiKey))
+        return Results.Problem(
+            detail: "Quản trị viên chưa cấu hình API Key AI.",
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    var model = GeminiClient.ResolveModel(aiSettings.GetValueOrDefault("system.ai.model"));
+    var temperature = decimal.TryParse(
+        aiSettings.GetValueOrDefault("system.ai.temperature"),
+        System.Globalization.NumberStyles.Number,
+        System.Globalization.CultureInfo.InvariantCulture,
+        out var configuredTemperature) ? (double)configuredTemperature : 0.7d;
+    var maxTokens = int.TryParse(aiSettings.GetValueOrDefault("system.ai.max-tokens"), out var configuredMaxTokens)
+        ? configuredMaxTokens
+        : 1024;
+    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+    timeout.CancelAfter(TimeSpan.FromSeconds(30));
     try
     {
-        var faqMatch = await faqService.FindMatchingFaqAsync(msg, cancellationToken);
-        if (faqMatch is not null)
-            return Results.Ok(new { response = faqMatch.Answer, suggestedProducts = Array.Empty<int>() });
-        var unfilledNotice = await faqService.FindUnfilledNoticeAsync(msg, cancellationToken);
-        if (unfilledNotice is not null)
-            return Results.Ok(new { response = unfilledNotice, suggestedProducts = Array.Empty<int>() });
+        var (scopeStatus, scope) = await gemini.GenerateAsync(apiKey, model, 0, 128, msg, timeout.Token,
+            PcStoreChatScope.ClassifierInstruction);
+        if (ProviderError(scopeStatus) is { } classificationError)
+            return classificationError;
+        if (scope is not ("IN_SCOPE" or "CATALOG"))
+            return Results.Ok(new { response = PcStoreChatScope.Refusal, suggestedProducts = Array.Empty<int>() });
 
-        var response = await orchestrator.GenerateCustomerReplyAsync(msg, cancellationToken);
-        return Results.Ok(new { response, suggestedProducts = Array.Empty<int>() });
+        var prompt = msg;
+        if (scope == "CATALOG")
+        {
+            var products = await context.Products.AsNoTracking().Include(p => p.Category)
+                .Where(p => p.IsActive && p.StockQuantity > 0 && p.Category != null && p.Category.IsActive)
+                .ToListAsync(timeout.Token);
+            var pricingTime = DateTimeOffset.UtcNow;
+            var productLines = products.Select(product =>
+                $"- {product.Category?.Name}: {product.Name}, {GetEffectiveProductPrice(product, pricingTime):0} VND, tồn {product.StockQuantity}");
+            prompt = $"Câu hỏi khách hàng:\n{msg}\n\nDanh mục PCSTORE:\n{string.Join('\n', productLines)}";
+        }
+
+        var (status, text) = await gemini.GenerateAsync(apiKey, model, temperature, maxTokens, prompt, timeout.Token,
+            PcStoreChatScope.ConsultantInstruction);
+        if (ProviderError(status) is { } answerError)
+            return answerError;
+
+        if (text is null)
+            return Results.Problem(detail: "Nhà cung cấp AI không trả về nội dung tư vấn.", statusCode: StatusCodes.Status502BadGateway);
+
+        return Results.Ok(new { response = text, suggestedProducts = Array.Empty<int>() });
     }
-    catch (AllProvidersFailedException exception)
+    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
     {
-        return Results.Problem(detail: exception.Message, statusCode: StatusCodes.Status503ServiceUnavailable);
+        return Results.Problem(detail: "Yêu cầu tới AI đã hết thời gian chờ.", statusCode: StatusCodes.Status504GatewayTimeout);
     }
-    catch (AiStreamInterruptedException exception)
+    catch (HttpRequestException exception)
     {
-        return Results.Problem(detail: exception.Message, statusCode: StatusCodes.Status502BadGateway);
+        app.Logger.LogWarning(exception, "AI consultation provider request failed.");
+        return Results.Problem(detail: "Không thể kết nối tới nhà cung cấp AI.", statusCode: StatusCodes.Status502BadGateway);
     }
+    catch (System.Text.Json.JsonException exception)
+    {
+        app.Logger.LogWarning(exception, "AI consultation provider returned an invalid response.");
+        return Results.Problem(detail: "Nhà cung cấp AI trả về dữ liệu không hợp lệ.", statusCode: StatusCodes.Status502BadGateway);
+    }
+
+    static IResult? ProviderError(HttpStatusCode status) => status switch
+    {
+        HttpStatusCode.TooManyRequests => Results.Problem(
+            detail: "Gemini đang giới hạn yêu cầu. Vui lòng thử lại sau.", statusCode: StatusCodes.Status429TooManyRequests),
+        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => Results.Problem(
+            detail: $"Nhà cung cấp AI không xử lý được yêu cầu (HTTP {(int)status}).", statusCode: StatusCodes.Status503ServiceUnavailable),
+        _ when (int)status is < 200 or >= 300 => Results.Problem(
+            detail: $"Nhà cung cấp AI không xử lý được yêu cầu (HTTP {(int)status}).", statusCode: StatusCodes.Status502BadGateway),
+        _ => null,
+    };
 });
-
-app.MapAdminContentEndpoints();
-app.MapChatStream();
 
 app.MapGet("/api/ai/upgrade-suggestions", async (AppDbContext context, string productIds) =>
 {
@@ -3172,30 +3330,41 @@ app.MapPost("/api/builds/user/{userId:int}", async Task<IResult> (
     var productIds = requestedItems.Select(item => item.ProductId).ToList();
     var products = await context.Products
         .AsNoTracking()
+        .Include(product => product.Category)
         .Include(product => product.TechnicalSpec)
-        .Where(product => productIds.Contains(product.Id) && product.IsActive)
+        .Where(product => productIds.Contains(product.Id) && product.IsActive
+            && product.Category != null && product.Category.IsActive)
         .ToListAsync(cancellationToken);
     if (products.Count != productIds.Count)
         return Results.BadRequest(new { message = "Một hoặc nhiều linh kiện không còn khả dụng." });
 
     var quantityByProduct = requestedItems.ToDictionary(item => item.ProductId, item => item.Quantity);
+    var pricingTime = DateTimeOffset.UtcNow;
+    var byType = products.GroupBy(product => product.Category!.ComponentType).ToList();
+    var items = products.Select(product => new PcBuildItem
+    {
+        ProductId = product.Id,
+        Quantity = quantityByProduct[product.Id],
+        UnitPrice = GetEffectiveProductPrice(product, pricingTime)
+    }).ToList();
     var build = new PcBuild
     {
         UserId = userId,
         BuildName = buildName,
         Purpose = purpose,
-        CreatedAt = DateTime.UtcNow,
-        EstimatedWattage = products.Sum(product =>
-            (product.TechnicalSpec?.TdpWattage ?? 0) * quantityByProduct[product.Id]),
-        IsCompatible = request.IsCompatible,
-        Items = products.Select(product => new PcBuildItem
+        CreatedAt = pricingTime.UtcDateTime,
+        EstimatedWattage = 50 + products.Sum(product => product.Category!.ComponentType switch
         {
-            ProductId = product.Id,
-            Quantity = quantityByProduct[product.Id],
-            UnitPrice = product.Price
-        }).ToList()
+            ComponentType.CPU => GetPhysicalBuildSpecs(product).CpuLoadWatts * quantityByProduct[product.Id],
+            ComponentType.GPU => (product.TechnicalSpec?.TdpWattage ?? 0) * quantityByProduct[product.Id],
+            ComponentType.RAM => (product.TechnicalSpec?.TdpWattage ?? 10) * quantityByProduct[product.Id],
+            _ => 0,
+        }),
+        IsCompatible = !byType.Any(group => group.Count() > 1)
+            && CheckPcBuildCompatibility(byType.ToDictionary(group => group.Key, group => group.Single())).Count == 0,
+        Items = items,
+        TotalPrice = items.Sum(item => item.Quantity * item.UnitPrice),
     };
-    build.TotalPrice = products.Sum(product => product.Price * quantityByProduct[product.Id]);
 
     context.PcBuilds.Add(build);
     await context.SaveChangesAsync(cancellationToken);
@@ -3414,7 +3583,7 @@ app.MapGet("/api/admin/stats", async (
         ? filteredOrders.Where(order => order.OrderDetails.Any(detail =>
             detail.Product != null && detail.Product.CategoryId == categoryId.Value))
         : filteredOrders;
-    var completedOrders = reportOrders.Where(order => order.Status == OrderStatus.Completed);
+    var paidOrders = reportOrders.Where(order => order.Status == OrderStatus.Completed && order.IsPaid);
     var reportDetails = context.OrderDetails
         .AsNoTracking()
         .Where(detail => detail.Order != null
@@ -3423,6 +3592,7 @@ app.MapGet("/api/admin/stats", async (
             && detail.Order.CreatedAt <= endDate);
     if (categoryId.HasValue)
         reportDetails = reportDetails.Where(detail => detail.Product != null && detail.Product.CategoryId == categoryId.Value);
+    var paidDetails = reportDetails.Where(detail => detail.Order!.IsPaid);
 
     var orderSummary = await reportOrders
         .GroupBy(_ => 1)
@@ -3430,9 +3600,10 @@ app.MapGet("/api/admin/stats", async (
         {
             totalOrders = group.Count(),
             completedOrders = group.Count(order => order.Status == OrderStatus.Completed),
+            paidOrders = group.Count(order => order.Status == OrderStatus.Completed && order.IsPaid),
             pendingOrders = group.Count(order => order.Status == OrderStatus.Pending),
             cancelledOrders = group.Count(order => order.Status == OrderStatus.Cancelled || order.Status == OrderStatus.DeliveryFailed),
-            revenue = group.Sum(order => order.Status == OrderStatus.Completed ? order.TotalAmount : 0m)
+            revenue = group.Sum(order => order.Status == OrderStatus.Completed && order.IsPaid ? order.TotalAmount : 0m)
         })
         .FirstOrDefaultAsync(cancellationToken);
     var totalOrderCount = orderSummary?.totalOrders ?? 0;
@@ -3440,13 +3611,14 @@ app.MapGet("/api/admin/stats", async (
     var pendingOrders = orderSummary?.pendingOrders ?? 0;
     var cancelledOrders = orderSummary?.cancelledOrders ?? 0;
     var totalRevenue = categoryId.HasValue
-        ? await reportDetails.SumAsync(detail => detail.UnitPrice * detail.Quantity, cancellationToken)
+        ? await paidDetails.SumAsync(detail => detail.UnitPrice * detail.Quantity, cancellationToken)
         : orderSummary?.revenue ?? 0m;
-    var averageOrderValue = completedOrderCount == 0 ? 0m : totalRevenue / completedOrderCount;
+    var paidOrderCount = orderSummary?.paidOrders ?? 0;
+    var averageOrderValue = paidOrderCount == 0 ? 0m : totalRevenue / paidOrderCount;
     var totalComponentsSold = await reportDetails.SumAsync(detail => detail.Quantity, cancellationToken);
 
     var revenueByDayData = categoryId.HasValue
-        ? await reportDetails
+        ? await paidDetails
             .GroupBy(detail => detail.Order!.CreatedAt.Date)
             .Select(group => new
             {
@@ -3456,7 +3628,7 @@ app.MapGet("/api/admin/stats", async (
             })
             .OrderBy(item => item.date)
             .ToListAsync(cancellationToken)
-        : await completedOrders
+        : await paidOrders
             .GroupBy(order => order.CreatedAt.Date)
             .Select(group => new
             {
@@ -3473,7 +3645,7 @@ app.MapGet("/api/admin/stats", async (
         .Select(item => new { item.date, item.revenue, count = item.orders })
         .ToList();
 
-    var revenueByCategory = await reportDetails
+    var revenueByCategory = await paidDetails
         .GroupBy(detail => detail.Product != null && detail.Product.Category != null ? detail.Product.Category.Name : "Khác")
         .Select(group => new
         {
@@ -3499,7 +3671,7 @@ app.MapGet("/api/admin/stats", async (
             productName = group.Key.productName,
             categoryName = group.Key.categoryName,
             unitsSold = group.Sum(detail => detail.Quantity),
-            revenue = group.Sum(detail => detail.UnitPrice * detail.Quantity)
+            revenue = group.Sum(detail => detail.Order!.IsPaid ? detail.UnitPrice * detail.Quantity : 0m)
         })
         .OrderByDescending(item => item.unitsSold)
         .ThenByDescending(item => item.revenue)
@@ -3507,7 +3679,7 @@ app.MapGet("/api/admin/stats", async (
         .ToListAsync(cancellationToken);
 
     var revenueByPaymentMethod = categoryId.HasValue
-        ? await reportDetails
+        ? await paidDetails
             .GroupBy(detail => detail.Order!.PaymentMethod)
             .Select(group => new
             {
@@ -3517,7 +3689,7 @@ app.MapGet("/api/admin/stats", async (
             })
             .OrderByDescending(item => item.revenue)
             .ToListAsync(cancellationToken)
-        : await completedOrders
+        : await paidOrders
             .GroupBy(order => order.PaymentMethod)
             .Select(group => new
             {
@@ -3552,6 +3724,7 @@ app.MapGet("/api/admin/stats", async (
             .AsNoTracking()
             .Where(detail => detail.Order != null
                 && detail.Order.Status == OrderStatus.Completed
+                && detail.Order.IsPaid
                 && detail.Order.CreatedAt >= previousPeriodStart
                 && detail.Order.CreatedAt <= previousPeriodEnd
                 && detail.Product != null
@@ -3560,6 +3733,7 @@ app.MapGet("/api/admin/stats", async (
         : await context.Orders
             .AsNoTracking()
             .Where(order => order.Status == OrderStatus.Completed
+                && order.IsPaid
                 && order.CreatedAt >= previousPeriodStart
                 && order.CreatedAt <= previousPeriodEnd)
             .SumAsync(order => order.TotalAmount, cancellationToken);
@@ -4020,7 +4194,8 @@ app.MapGet("/api/admin/role-permissions/{role}", async Task<IResult> (
                 module.Key,
                 action.Key,
                 selectedRole == UserRole.Admin
-                    || (stored.TryGetValue(key, out var saved)
+                    ? RolePermissionCatalog.IsAllowedByDefault(selectedRole, module.Key, action.Key)
+                    : (stored.TryGetValue(key, out var saved)
                         ? saved.IsAllowed
                         : RolePermissionCatalog.IsAllowedByDefault(selectedRole, module.Key, action.Key)));
         }))
@@ -5395,9 +5570,18 @@ app.MapPatch("/api/admin/vouchers/{id:int}/active", async Task<IResult> (
 
 app.MapPost("/api/vouchers/validate", async Task<IResult> (
     AppDbContext context,
+    HttpContext httpContext,
+    IDataProtectionProvider dataProtectionProvider,
     ValidateVoucherRequest request,
     CancellationToken cancellationToken) =>
 {
+    httpContext.Response.Headers.CacheControl = "no-store";
+    if (httpContext.Request.Headers.ContainsKey("Authorization"))
+    {
+        var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+        if (user is null) return Results.Unauthorized();
+        if (user.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
     if (string.IsNullOrWhiteSpace(request.Code)
         || request.OrderSubtotal <= 0
         || request.OrderSubtotal > 1_000_000_000m)
@@ -5429,6 +5613,7 @@ app.MapGet("/api/admin/system-configuration", async Task<IResult> (
     HttpContext httpContext,
     IDataProtectionProvider dataProtectionProvider,
     DatabaseConnectionProvider databaseConnectionProvider,
+    GeminiClient gemini,
     CancellationToken cancellationToken) =>
 {
     var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
@@ -5442,7 +5627,7 @@ app.MapGet("/api/admin/system-configuration", async Task<IResult> (
     var currentConnectionString = databaseConnectionProvider.ConnectionString;
     var pendingRestart = false;
     var passwordConfigured = false;
-    if (values.TryGetValue("system.database.connection", out var encryptedConnection)
+    if (!databaseConnectionProvider.IsManaged && values.TryGetValue("system.database.connection", out var encryptedConnection)
         && !string.IsNullOrWhiteSpace(encryptedConnection))
     {
         currentConnectionString = protector.Unprotect(encryptedConnection);
@@ -5454,9 +5639,7 @@ app.MapGet("/api/admin/system-configuration", async Task<IResult> (
 
     var database = new NpgsqlConnectionStringBuilder(currentConnectionString);
     passwordConfigured = !string.IsNullOrWhiteSpace(database.Password);
-    var aiKeyConfigured = values.TryGetValue("system.ai.api-key", out var encryptedAiKey)
-        && !string.IsNullOrWhiteSpace(encryptedAiKey)
-        && !string.IsNullOrWhiteSpace(protector.Unprotect(encryptedAiKey));
+    var aiKeyConfigured = !string.IsNullOrWhiteSpace(gemini.ResolveApiKey(values.GetValueOrDefault("system.ai.api-key")));
     decimal ReadDecimal(string key, decimal fallback) =>
         values.TryGetValue(key, out var raw) && decimal.TryParse(
             raw,
@@ -5475,8 +5658,9 @@ app.MapGet("/api/admin/system-configuration", async Task<IResult> (
         database.Username ?? string.Empty,
         passwordConfigured,
         pendingRestart,
+        databaseConnectionProvider.IsManaged,
         aiKeyConfigured,
-        values.GetValueOrDefault("system.ai.model", "gemini-3.8-flash"),
+        GeminiClient.ResolveModel(values.GetValueOrDefault("system.ai.model")),
         ReadDecimal("system.ai.temperature", 0.7m),
         ReadInt("system.ai.max-tokens", 1024),
         ReadInt("system.rag.top-k", 5),
@@ -5499,6 +5683,13 @@ app.MapPost("/api/admin/system-configuration/test-database", async Task<IResult>
     var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
+    if (databaseConnectionProvider.IsManaged)
+    {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        return await context.Database.CanConnectAsync(cancellationToken)
+            ? Results.Ok(new ConfigurationHealthResponse("Connected", stopwatch.Elapsed.TotalMilliseconds, "Kết nối PostgreSQL do môi trường triển khai cung cấp đang hoạt động."))
+            : Results.Ok(new ConfigurationHealthResponse("Error", null, "Không thể kết nối PostgreSQL do môi trường triển khai cung cấp."));
+    }
     var validationError = ValidateDatabaseConfiguration(request);
     if (validationError is not null) return Results.BadRequest(new { message = validationError });
 
@@ -5560,7 +5751,7 @@ app.MapPost("/api/admin/system-configuration/test-ai", async Task<IResult> (
     AppDbContext context,
     HttpContext httpContext,
     IDataProtectionProvider dataProtectionProvider,
-    IHttpClientFactory httpClientFactory,
+    GeminiClient gemini,
     AiConfigurationRequest request,
     CancellationToken cancellationToken) =>
 {
@@ -5570,37 +5761,37 @@ app.MapPost("/api/admin/system-configuration/test-ai", async Task<IResult> (
 
     var validationError = ValidateAiConfiguration(request);
     if (validationError is not null) return Results.BadRequest(new { message = validationError });
-    var values = await context.SystemSettings.AsNoTracking()
-        .Where(setting => setting.Key.StartsWith("system.ai."))
-        .ToDictionaryAsync(setting => setting.Key, setting => setting.Value, cancellationToken);
     var apiKey = request.ApiKey?.Trim();
     if (string.IsNullOrWhiteSpace(apiKey))
     {
-        if (!values.TryGetValue("system.ai.api-key", out var protectedApiKey)
-            || string.IsNullOrWhiteSpace(protectedApiKey))
+        var protectedApiKey = await context.SystemSettings.AsNoTracking()
+            .Where(setting => setting.Key == "system.ai.api-key")
+            .Select(setting => setting.Value)
+            .FirstOrDefaultAsync(cancellationToken);
+        apiKey = gemini.ResolveApiKey(protectedApiKey);
+        if (string.IsNullOrWhiteSpace(apiKey))
             return Results.Ok(new ConfigurationHealthResponse("NotConfigured", null, "Nhập API Key để kiểm tra kết nối."));
-        apiKey = dataProtectionProvider.CreateProtector("PCSTORE.API.SystemConfiguration.v1").Unprotect(protectedApiKey);
     }
-    var model = request.Model.Trim();
-    var url = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}";
-    using var message = new HttpRequestMessage(HttpMethod.Get, url);
-    message.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey);
+    var model = GeminiClient.ResolveModel(request.Model);
     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     timeout.CancelAfter(TimeSpan.FromSeconds(10));
     var stopwatch = System.Diagnostics.Stopwatch.StartNew();
     try
     {
-        using var response = await httpClientFactory.CreateClient().SendAsync(message, timeout.Token);
+        var (status, text) = await gemini.GenerateAsync(
+            apiKey, model, (double)request.Temperature, request.MaxTokens, "Chỉ trả lời: OK", timeout.Token);
         stopwatch.Stop();
-        if (response.IsSuccessStatusCode)
-            return Results.Ok(new ConfigurationHealthResponse("Connected", stopwatch.Elapsed.TotalMilliseconds, "Kết nối API AI thành công."));
-        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        if ((int)status is >= 200 and < 300)
+            return Results.Ok(text is not null
+                ? new ConfigurationHealthResponse("Connected", stopwatch.Elapsed.TotalMilliseconds, "Gemini tạo phản hồi thành công.")
+                : new ConfigurationHealthResponse("ProviderError", stopwatch.Elapsed.TotalMilliseconds, "Gemini không trả về văn bản. Hãy kiểm tra giới hạn token."));
+        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             return Results.Ok(new ConfigurationHealthResponse("InvalidApiKey", stopwatch.Elapsed.TotalMilliseconds, "API Key bị từ chối. Hãy kiểm tra lại key đã lưu."));
-        if (response.StatusCode == HttpStatusCode.NotFound)
+        if (status == HttpStatusCode.NotFound)
             return Results.Ok(new ConfigurationHealthResponse("ModelNotFound", stopwatch.Elapsed.TotalMilliseconds, "Không tìm thấy model đã chọn."));
-        if ((int)response.StatusCode == 429)
+        if (status == HttpStatusCode.TooManyRequests)
             return Results.Ok(new ConfigurationHealthResponse("RateLimited", stopwatch.Elapsed.TotalMilliseconds, "Nhà cung cấp AI đang giới hạn yêu cầu."));
-        return Results.Ok(new ConfigurationHealthResponse("ProviderError", stopwatch.Elapsed.TotalMilliseconds, $"Nhà cung cấp AI trả về HTTP {(int)response.StatusCode}."));
+        return Results.Ok(new ConfigurationHealthResponse("ProviderError", stopwatch.Elapsed.TotalMilliseconds, $"Nhà cung cấp AI trả về HTTP {(int)status}."));
     }
     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
     {
@@ -5612,9 +5803,13 @@ app.MapPost("/api/admin/system-configuration/test-ai", async Task<IResult> (
             .LogWarning(exception, "AI provider health check failed.");
         return Results.Ok(new ConfigurationHealthResponse("Disconnected", null, "Không kết nối được tới nhà cung cấp AI."));
     }
+    catch (System.Text.Json.JsonException)
+    {
+        return Results.Ok(new ConfigurationHealthResponse("ProviderError", null, "Gemini trả về dữ liệu không hợp lệ."));
+    }
 })
     .WithSummary("Kiểm tra kết nối API AI")
-    .WithDescription("Kiểm tra model với API Key nhập tạm thời hoặc key đã mã hóa trong cấu hình; không lưu key nhập tạm.")
+    .WithDescription("Yêu cầu Gemini tạo một phản hồi ngắn với API Key nhập tạm thời, key đã lưu hoặc key cấu hình phía máy chủ.")
     .Produces<ConfigurationHealthResponse>(StatusCodes.Status200OK)
     .Produces(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status401Unauthorized)
@@ -5632,7 +5827,7 @@ app.MapPut("/api/admin/system-configuration", async Task<IResult> (
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
-    var databaseError = ValidateDatabaseConfiguration(request.Database);
+    var databaseError = databaseConnectionProvider.IsManaged ? null : ValidateDatabaseConfiguration(request.Database);
     if (databaseError is not null) return Results.BadRequest(new { message = databaseError });
     var aiError = ValidateAiConfiguration(request.Ai);
     if (aiError is not null) return Results.BadRequest(new { message = aiError });
@@ -5641,14 +5836,16 @@ app.MapPut("/api/admin/system-configuration", async Task<IResult> (
     var settings = await context.SystemSettings
         .Where(setting => setting.Key.StartsWith("system."))
         .ToDictionaryAsync(setting => setting.Key, cancellationToken);
-    var previousConnectionString = settings.TryGetValue("system.database.connection", out var savedDatabase)
+    var previousConnectionString = !databaseConnectionProvider.IsManaged && settings.TryGetValue("system.database.connection", out var savedDatabase)
         ? protector.Unprotect(savedDatabase.Value)
         : databaseConnectionProvider.ConnectionString;
     var databasePassword = request.Database.Password;
     if (string.IsNullOrEmpty(databasePassword) && !string.IsNullOrEmpty(previousConnectionString))
         databasePassword = new NpgsqlConnectionStringBuilder(previousConnectionString).Password;
 
-    var connectionString = CreateDatabaseConnectionString(request.Database with { Password = databasePassword });
+    var connectionString = databaseConnectionProvider.IsManaged
+        ? previousConnectionString
+        : CreateDatabaseConnectionString(request.Database with { Password = databasePassword });
     try
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -5671,7 +5868,7 @@ app.MapPut("/api/admin/system-configuration", async Task<IResult> (
 
     var previousAiConfiguration = new
     {
-        model = settings.GetValueOrDefault("system.ai.model")?.Value ?? "gemini-3.8-flash",
+        model = GeminiClient.ResolveModel(settings.GetValueOrDefault("system.ai.model")?.Value),
         temperature = settings.GetValueOrDefault("system.ai.temperature")?.Value ?? "0.7",
         maxTokens = settings.GetValueOrDefault("system.ai.max-tokens")?.Value ?? "1024",
         ragTopK = settings.GetValueOrDefault("system.rag.top-k")?.Value ?? "5",
@@ -5692,10 +5889,11 @@ app.MapPut("/api/admin/system-configuration", async Task<IResult> (
         }
     }
 
-    SetSetting("system.database.connection", protector.Protect(connectionString), "Encrypted PostgreSQL connection string.");
+    if (!databaseConnectionProvider.IsManaged)
+        SetSetting("system.database.connection", protector.Protect(connectionString), "Encrypted PostgreSQL connection string.");
     if (!string.IsNullOrWhiteSpace(request.Ai.ApiKey))
         SetSetting("system.ai.api-key", protector.Protect(request.Ai.ApiKey.Trim()), "Encrypted AI provider API key.");
-    SetSetting("system.ai.model", request.Ai.Model.Trim(), "AI provider model.");
+    SetSetting("system.ai.model", GeminiClient.ResolveModel(request.Ai.Model), "AI provider model.");
     SetSetting("system.ai.temperature", request.Ai.Temperature.ToString(System.Globalization.CultureInfo.InvariantCulture), "AI sampling temperature.");
     SetSetting("system.ai.max-tokens", request.Ai.MaxTokens.ToString(System.Globalization.CultureInfo.InvariantCulture), "AI maximum output tokens.");
     SetSetting("system.rag.top-k", request.Ai.RagTopK.ToString(System.Globalization.CultureInfo.InvariantCulture), "RAG retrieval top-K.");
@@ -5922,6 +6120,24 @@ if (app.Environment.IsDevelopment())
             updated = products.Count,
             missingSkus = requestedSkus.Where(sku => !matchedSkus.Contains(sku))
         });
+    });
+}
+
+app.MapGet("/healthz", async Task<IResult> (AppDbContext context, CancellationToken cancellationToken) =>
+    await context.Database.CanConnectAsync(cancellationToken)
+        ? Results.Ok(new { status = "ready" })
+        : Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
+
+var storefront = app.Environment.WebRootFileProvider.GetFileInfo("index.html");
+if (storefront.Exists)
+{
+    app.MapFallback((HttpContext context) =>
+    {
+        var request = context.Request;
+        return (HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method))
+            && !request.Path.StartsWithSegments("/api") && !request.Path.StartsWithSegments("/hubs")
+            ? Results.File(storefront.CreateReadStream(), "text/html; charset=utf-8")
+            : Results.NotFound();
     });
 }
 
@@ -6398,7 +6614,7 @@ static decimal CalculateVoucherDiscount(Voucher voucher, decimal subtotal)
         : voucher.DiscountValue;
     if (voucher.MaximumDiscountAmount.HasValue)
         discount = Math.Min(discount, voucher.MaximumDiscountAmount.Value);
-    return Math.Min(Math.Max(0m, discount), subtotal);
+    return Math.Min(Math.Max(0m, Math.Round(discount, 2, MidpointRounding.AwayFromZero)), subtotal);
 }
 
 static string NormalizeVoucherDiscountType(string? value) =>
@@ -6478,8 +6694,19 @@ static string? SerializeAdditionalSpecs(Dictionary<string, string>? specs) =>
         : null;
 
 static List<PcCompatibilityIssue> CheckPcBuildCompatibility(
-    IReadOnlyDictionary<ComponentType, Product> parts)
+    IReadOnlyDictionary<ComponentType, Product> parts,
+    Func<Product, PcPhysicalSpecs>? readPhysicalSpecs = null)
 {
+    static bool SameSocket(string first, string second) => string.Equals(
+        first.Replace(" ", "").Replace("-", ""),
+        second.Replace(" ", "").Replace("-", ""),
+        StringComparison.OrdinalIgnoreCase);
+
+    static bool UsesSoDimm(Product product) =>
+        ($"{product.Name} {product.TechnicalSpec?.FormFactor}")
+            .Replace("-", "").Replace(" ", "")
+            .Contains("SODIMM", StringComparison.OrdinalIgnoreCase);
+
     parts.TryGetValue(ComponentType.CPU, out var cpu);
     parts.TryGetValue(ComponentType.Mainboard, out var mainboard);
     parts.TryGetValue(ComponentType.RAM, out var ram);
@@ -6487,14 +6714,12 @@ static List<PcCompatibilityIssue> CheckPcBuildCompatibility(
     parts.TryGetValue(ComponentType.PSU, out var psu);
     parts.TryGetValue(ComponentType.Case, out var pcCase);
     parts.TryGetValue(ComponentType.Cooler, out var cooler);
+    readPhysicalSpecs ??= GetPhysicalBuildSpecs;
 
     var issues = new List<PcCompatibilityIssue>();
     if (!string.IsNullOrWhiteSpace(cpu?.TechnicalSpec?.Socket)
         && !string.IsNullOrWhiteSpace(mainboard?.TechnicalSpec?.Socket)
-        && !string.Equals(
-            cpu.TechnicalSpec.Socket.Trim(),
-            mainboard.TechnicalSpec.Socket.Trim(),
-            StringComparison.OrdinalIgnoreCase))
+        && !SameSocket(cpu.TechnicalSpec.Socket.Trim(), mainboard.TechnicalSpec.Socket.Trim()))
     {
         issues.Add(new(
             "critical",
@@ -6518,19 +6743,36 @@ static List<PcCompatibilityIssue> CheckPcBuildCompatibility(
         }
     }
 
-    var estimatedPower = (cpu?.TechnicalSpec?.TdpWattage ?? 0)
+    if (mainboard is not null && ram is not null && UsesSoDimm(mainboard) != UsesSoDimm(ram))
+    {
+        var supportedForm = UsesSoDimm(mainboard) ? "SO-DIMM" : "DIMM";
+        issues.Add(new("critical", "ram-form-factor", $"Mainboard cần RAM dạng {supportedForm}.",
+            [ComponentType.Mainboard, ComponentType.RAM]));
+    }
+
+    if (mainboard is not null && ram is not null
+        && readPhysicalSpecs(mainboard).MaxMemoryGb is int ramLimit
+        && readPhysicalSpecs(ram).CapacityGb is int ramCapacity && ramCapacity > ramLimit)
+    {
+        issues.Add(new("critical", "ram-capacity", $"Mainboard hỗ trợ tối đa {ramLimit}GB RAM, bộ RAM đã chọn là {ramCapacity}GB.",
+            [ComponentType.Mainboard, ComponentType.RAM]));
+    }
+
+    var cpuPower = cpu is null ? 0 : readPhysicalSpecs(cpu).CpuLoadWatts;
+    var estimatedPower = cpuPower
         + (gpu?.TechnicalSpec?.TdpWattage ?? 0)
-        + (ram?.TechnicalSpec?.TdpWattage ?? 10)
+        + (ram is null ? 0 : ram.TechnicalSpec?.TdpWattage ?? 10)
         + 50;
+    var requiredPower = Math.Max(estimatedPower, gpu?.TechnicalSpec?.RecommendedPsu ?? 0);
     var psuCapacity = psu?.TechnicalSpec?.TdpWattage
         ?? psu?.TechnicalSpec?.RecommendedPsu
         ?? 0;
-    if (psuCapacity > 0 && estimatedPower > psuCapacity)
+    if (psuCapacity > 0 && requiredPower > psuCapacity)
     {
         issues.Add(new(
             "critical",
             "power",
-            $"Công suất ước tính ({estimatedPower}W) vượt khả năng nguồn ({psuCapacity}W).",
+            $"Cần nguồn tối thiểu {requiredPower}W, nguồn đã chọn là {psuCapacity}W.",
             [ComponentType.PSU, ComponentType.CPU, ComponentType.GPU]));
     }
 
@@ -6546,9 +6788,8 @@ static List<PcCompatibilityIssue> CheckPcBuildCompatibility(
             [ComponentType.Mainboard, ComponentType.Case]));
     }
 
-    var maxGpuLength = ReadAdditionalSpecInt(pcCase, "maxGpuLengthMm");
     if (gpu?.TechnicalSpec?.LengthMm is int gpuLength
-        && maxGpuLength is int gpuLimit
+        && pcCase is not null && readPhysicalSpecs(pcCase).GpuClearanceMm is int gpuLimit
         && gpuLength > gpuLimit)
     {
         issues.Add(new(
@@ -6562,7 +6803,7 @@ static List<PcCompatibilityIssue> CheckPcBuildCompatibility(
     if (!string.IsNullOrWhiteSpace(cpu?.TechnicalSpec?.Socket)
         && !string.IsNullOrWhiteSpace(coolerSocketSupport)
         && !coolerSocketSupport.Split('/', ',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-            .Contains(cpu.TechnicalSpec.Socket.Trim(), StringComparer.OrdinalIgnoreCase))
+            .Any(socket => SameSocket(socket, cpu.TechnicalSpec.Socket.Trim())))
     {
         issues.Add(new(
             "critical",
@@ -6571,17 +6812,32 @@ static List<PcCompatibilityIssue> CheckPcBuildCompatibility(
             [ComponentType.CPU, ComponentType.Cooler]));
     }
 
-    var coolerHeight = ReadAdditionalSpecInt(cooler, "heightMm");
-    var maxCoolerHeight = ReadAdditionalSpecInt(pcCase, "maxCpuCoolerHeightMm");
-    if (coolerHeight is int coolerSize
-        && maxCoolerHeight is int coolerLimit
-        && coolerSize > coolerLimit)
+    if (cooler?.TechnicalSpec?.TdpWattage is > 0 and int coolerPower
+        && cpuPower > coolerPower)
     {
         issues.Add(new(
             "critical",
-            "cooler-height",
-            $"Tản nhiệt cao {coolerSize}mm, vượt giới hạn case {coolerLimit}mm.",
-            [ComponentType.Cooler, ComponentType.Case]));
+            "cooler-power",
+            $"Tản nhiệt có mức công bố {coolerPower}W, thấp hơn mức công bố {cpuPower}W của CPU.",
+            [ComponentType.CPU, ComponentType.Cooler]));
+    }
+
+    if (pcCase is not null && cooler is not null)
+    {
+        var caseSpecs = readPhysicalSpecs(pcCase);
+        var coolerSpecs = readPhysicalSpecs(cooler);
+        if (coolerSpecs.RadiatorMm is int radiatorSize)
+        {
+            if (caseSpecs.RadiatorSizes.Length > 0 && !caseSpecs.RadiatorSizes.Contains(radiatorSize))
+                issues.Add(new("critical", "radiator-size", $"Case không liệt kê hỗ trợ radiator {radiatorSize}mm.",
+                    [ComponentType.Cooler, ComponentType.Case]));
+        }
+        else if (coolerSpecs.CoolerHeightMm is int coolerSize
+            && caseSpecs.CoolerClearanceMm is int coolerLimit && coolerSize > coolerLimit)
+        {
+            issues.Add(new("critical", "cooler-height", $"Tản nhiệt cao {coolerSize}mm, vượt giới hạn case {coolerLimit}mm.",
+                [ComponentType.Cooler, ComponentType.Case]));
+        }
     }
 
     return issues;
@@ -6589,52 +6845,62 @@ static List<PcCompatibilityIssue> CheckPcBuildCompatibility(
 
 static bool CaseSupportsMainboard(Product pcCase, Product mainboard)
 {
-    var caseForm = pcCase.TechnicalSpec?.FormFactor?.ToLowerInvariant() ?? string.Empty;
-    var boardForm = mainboard.TechnicalSpec?.FormFactor?.ToLowerInvariant() ?? string.Empty;
-    if (caseForm.Length == 0 || boardForm.Length == 0)
-        return true;
-
-    if (caseForm.Contains("tower"))
+    static int? Size(string? form)
     {
-        if (caseForm.Contains("mini") && !caseForm.Contains("mid"))
-            return boardForm.Contains("itx");
-        if (caseForm.Contains("micro"))
-            return boardForm.Contains("itx") || boardForm.Contains("micro") || boardForm.Contains("matx");
-        if (caseForm.Contains("mid"))
-            return boardForm.Contains("itx") || boardForm.Contains("micro") || boardForm.Contains("matx") || boardForm == "atx";
-        if (caseForm.Contains("full") || caseForm.Contains("super"))
-            return true;
+        var value = form?.ToLowerInvariant().Replace(" ", "").Replace("-", "");
+        return value switch
+        {
+            null or "" => null,
+            _ when value.Contains("eatx") || value.Contains("fulltower") || value.Contains("supertower") => 4,
+            _ when value.Contains("micro") || value.Contains("matx") || value.Contains("minitower") => 2,
+            _ when value.Contains("atx") || value.Contains("midtower") => 3,
+            _ when value.Contains("itx") => 1,
+            _ => null,
+        };
     }
 
-    if (caseForm.Contains("eatx"))
-        return boardForm.Contains("eatx") || boardForm == "atx" || boardForm.Contains("micro") || boardForm.Contains("itx");
-    if (caseForm.Contains("atx"))
-        return boardForm == "atx" || boardForm.Contains("micro") || boardForm.Contains("itx");
-    if (caseForm.Contains("micro") || caseForm.Contains("matx"))
-        return boardForm.Contains("micro") || boardForm.Contains("matx") || boardForm.Contains("itx");
-    if (caseForm.Contains("itx"))
-        return boardForm.Contains("itx");
-
-    return true;
+    var caseSize = Size(pcCase.TechnicalSpec?.FormFactor);
+    var boardSize = Size(mainboard.TechnicalSpec?.FormFactor);
+    return !caseSize.HasValue || !boardSize.HasValue || boardSize.Value <= caseSize.Value;
 }
 
-static int? ReadAdditionalSpecInt(Product? product, string propertyName)
+static PcPhysicalSpecs GetPhysicalBuildSpecs(Product product)
 {
-    var json = product?.TechnicalSpec?.AdditionalSpecsJson;
-    if (string.IsNullOrWhiteSpace(json))
-        return null;
+    var json = product.TechnicalSpec?.AdditionalSpecsJson;
+    var cpu = product.Category?.ComponentType == ComponentType.CPU;
+    PcPhysicalSpecs WithoutDimensions() => new(null, null, null, null, null, null, [],
+        cpu ? PcBuildProfile.CpuLoadWatts(product, null) : 0);
+    if (string.IsNullOrWhiteSpace(json)) return WithoutDimensions();
 
     try
     {
         using var document = System.Text.Json.JsonDocument.Parse(json);
-        return document.RootElement.TryGetProperty(propertyName, out var property)
-            && property.TryGetInt32(out var value)
-                ? value
-                : null;
+        var specs = document.RootElement;
+        if (specs.ValueKind != System.Text.Json.JsonValueKind.Object)
+            return WithoutDimensions();
+
+        int? ReadInt(string key)
+        {
+            if (!specs.TryGetProperty(key, out var property)) return null;
+            if (property.ValueKind == System.Text.Json.JsonValueKind.Number && property.TryGetInt32(out var number))
+                return number;
+            return property.ValueKind == System.Text.Json.JsonValueKind.String
+                && int.TryParse(property.GetString(), out number) ? number : null;
+        }
+
+        var radiators = specs.TryGetProperty("radiatorSupport", out var support)
+            && support.ValueKind == System.Text.Json.JsonValueKind.String
+            ? System.Text.RegularExpressions.Regex.Matches(support.GetString() ?? "", @"\b\d{2,3}(?=\s*mm\b)")
+                .Select(match => int.Parse(match.Value, System.Globalization.CultureInfo.InvariantCulture)).ToArray()
+            : Array.Empty<int>();
+
+        return new(ReadInt("capacityGb"), ReadInt("maxMemoryGb"), ReadInt("maxGpuLengthMm"),
+            ReadInt("maxCpuCoolerHeightMm"), ReadInt("heightMm"), ReadInt("radiatorSizeMm"), radiators,
+            cpu ? PcBuildProfile.CpuLoadWatts(product, ReadInt("maxTurboPowerW")) : 0);
     }
     catch (System.Text.Json.JsonException)
     {
-        return null;
+        return WithoutDimensions();
     }
 }
 
@@ -6665,9 +6931,9 @@ static string? ValidateAiConfiguration(AiConfigurationRequest request)
 {
     if (request.ApiKey?.Length > 2048)
         return "API Key vượt quá độ dài cho phép.";
-    if (!string.IsNullOrWhiteSpace(request.Model)
-        && (request.Model.Length > 100
-            || !request.Model.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.')))
+    if (string.IsNullOrWhiteSpace(request.Model)
+        || request.Model.Length > 100
+        || !request.Model.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.'))
         return "Tên model chỉ được chứa chữ, số, dấu chấm, gạch ngang hoặc gạch dưới.";
     if (request.Temperature is < 0 or > 2)
         return "Temperature phải nằm trong khoảng 0 đến 2.";
@@ -6746,11 +7012,6 @@ static (string Module, string Action)? GetRolePermissionRequirement(string path,
     var normalizedPath = path.TrimEnd('/');
     if (normalizedPath.StartsWith("/api/admin/audit-logs", StringComparison.OrdinalIgnoreCase))
         return ("auditlogs", "view");
-    if (normalizedPath.StartsWith("/api/admin/csrf-token", StringComparison.OrdinalIgnoreCase)
-        || normalizedPath.StartsWith("/api/admin/faqs", StringComparison.OrdinalIgnoreCase))
-        return ("faqs", GetCrudAction(normalizedPath, method));
-    if (normalizedPath.StartsWith("/api/admin/ai-settings", StringComparison.OrdinalIgnoreCase))
-        return ("aisettings", method.Equals("GET", StringComparison.OrdinalIgnoreCase) ? "view" : "update");
     if (normalizedPath.StartsWith("/api/admin/role-permissions", StringComparison.OrdinalIgnoreCase))
         return ( "permissions", method.Equals("GET", StringComparison.OrdinalIgnoreCase) ? "view" : "update" );
 
@@ -6803,6 +7064,10 @@ static (string Module, string Action)? GetRolePermissionRequirement(string path,
     if (normalizedPath.Equals("/api/orders", StringComparison.OrdinalIgnoreCase)
         && method.Equals("GET", StringComparison.OrdinalIgnoreCase))
         return ("orders", "view");
+    if (normalizedPath.StartsWith("/api/orders/", StringComparison.OrdinalIgnoreCase)
+        && normalizedPath.EndsWith("/cod-reconciliation", StringComparison.OrdinalIgnoreCase)
+        && method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+        return ("cod", "update");
     if (normalizedPath.StartsWith("/api/orders/", StringComparison.OrdinalIgnoreCase)
         && (normalizedPath.EndsWith("/confirm", StringComparison.OrdinalIgnoreCase)
             || normalizedPath.EndsWith("/status", StringComparison.OrdinalIgnoreCase)))
@@ -6869,6 +7134,79 @@ static async Task InitializeRolePermissionsAsync(AppDbContext context)
     }
 
     await context.SaveChangesAsync();
+}
+
+static async Task<CartProductDto[]> ReadCartAsync(AppDbContext context, int userId, CancellationToken cancellationToken)
+{
+    var lines = await context.CartItems.AsNoTracking().Include(item => item.Product).ThenInclude(product => product.Category)
+        .Where(item => item.UserId == userId).OrderBy(item => item.ProductId).ToListAsync(cancellationToken);
+    var now = DateTimeOffset.UtcNow;
+    return lines.Select(item => new CartProductDto(item.ProductId, item.Product.Sku, item.Product.Name, item.Product.ImageUrl,
+        GetEffectiveProductPrice(item.Product, now), item.Product.Price,
+        item.Product.IsActive && item.Product.Category?.IsActive == true ? item.Product.StockQuantity : 0,
+        item.Quantity)).ToArray();
+}
+
+// Serialize mutations and checkout for one customer, including the first insert into an empty cart.
+static async Task<bool> LockCustomerCartAsync(AppDbContext context, int userId, CancellationToken cancellationToken)
+{
+    var ids = await context.Database.SqlQuery<int>($"""
+        SELECT "Id" AS "Value" FROM "Users"
+        WHERE "Id" = {userId} AND "IsActive" AND "Role" = {UserRole.Customer.ToString()}
+        FOR UPDATE
+        """).ToListAsync(cancellationToken);
+    return ids.Count == 1;
+}
+
+static async Task<IResult> ChangeCartAsync(AppDbContext context, HttpContext httpContext,
+    IDataProtectionProvider dataProtectionProvider, IReadOnlyList<OrderItemDto>? changes, bool add,
+    CancellationToken cancellationToken)
+{
+    httpContext.Response.Headers.CacheControl = "no-store";
+    var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    if (user is null) return Results.Unauthorized();
+    if (user.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
+    if (changes is null || changes.Count is < 1 or > 100
+        || changes.Any(change => change is null || change.ProductId <= 0 || change.Quantity < (add ? 1 : 0))
+        || changes.Select(change => change.ProductId).Distinct().Count() != changes.Count)
+        return Results.BadRequest(new { message = "Danh sách sản phẩm hoặc số lượng không hợp lệ." });
+
+    await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+    if (!await LockCustomerCartAsync(context, user.Id, cancellationToken)) return Results.Unauthorized();
+    var productIds = changes.Select(change => change.ProductId).ToArray();
+    var lines = await context.CartItems.Where(item => item.UserId == user.Id && productIds.Contains(item.ProductId))
+        .ToDictionaryAsync(item => item.ProductId, cancellationToken);
+    var products = await context.Products.AsNoTracking().Include(product => product.Category)
+        .Where(product => productIds.Contains(product.Id)).ToDictionaryAsync(product => product.Id, cancellationToken);
+
+    foreach (var change in changes)
+    {
+        lines.TryGetValue(change.ProductId, out var line);
+        var previousQuantity = line?.Quantity ?? 0;
+        var newQuantity = add ? (long)previousQuantity + change.Quantity : change.Quantity;
+        if (newQuantity > previousQuantity
+            && (!products.TryGetValue(change.ProductId, out var product) || !product.IsActive
+                || product.Category?.IsActive != true || newQuantity > product.StockQuantity))
+            return Results.Conflict(new { message = "Sản phẩm đã hết hàng hoặc số lượng vượt tồn kho." });
+
+        if (newQuantity == 0)
+        {
+            if (line is not null) context.CartItems.Remove(line);
+        }
+        else if (line is null)
+        {
+            context.CartItems.Add(new CartItem { UserId = user.Id, ProductId = change.ProductId, Quantity = (int)newQuantity });
+        }
+        else
+        {
+            line.Quantity = (int)newQuantity;
+        }
+    }
+
+    await context.SaveChangesAsync(cancellationToken);
+    var cart = await ReadCartAsync(context, user.Id, cancellationToken);
+    await transaction.CommitAsync(cancellationToken);
+    return Results.Ok(new { userId = user.Id, items = cart });
 }
 
 static async Task<User?> GetActiveAuthenticatedUserAsync(
@@ -7100,77 +7438,34 @@ static string GetOrderStatusLabel(OrderStatus status) =>
         _ => status.ToString()
     };
 
-static double GetBuildMetric(Product product, ComponentType type)
-{
-    var specsJson = product.TechnicalSpec?.AdditionalSpecsJson;
-    using var document = string.IsNullOrWhiteSpace(specsJson)
-        ? System.Text.Json.JsonDocument.Parse("{}")
-        : System.Text.Json.JsonDocument.Parse(specsJson);
-
-    double ReadNumber(string key)
-    {
-        if (!document.RootElement.TryGetProperty(key, out var value)) return 0d;
-        return value.ValueKind switch
-        {
-            System.Text.Json.JsonValueKind.Number when value.TryGetDouble(out var number) => number,
-            System.Text.Json.JsonValueKind.String when double.TryParse(value.GetString(), out var number) => number,
-            _ => 0d
-        };
-    }
-
-    return type switch
-    {
-        ComponentType.CPU => ReadNumber("coreCount") * Math.Max(ReadNumber("boostClock"), ReadNumber("baseClock")),
-        ComponentType.RAM => ReadNumber("capacityGb") * Math.Max(product.TechnicalSpec?.RamBusSpeed ?? 0, 1),
-        ComponentType.GPU => ReadNumber("vramGb"),
-        ComponentType.SSD or ComponentType.HDD =>
-            ReadNumber("readSpeed") + ReadNumber("writeSpeed") + ReadNumber("capacityGb") * 0.01d,
-        ComponentType.PSU => product.TechnicalSpec?.TdpWattage ?? ReadNumber("wattage"),
-        ComponentType.Cooler => ReadNumber("tdpSupport") + ReadNumber("coolingCapacity"),
-        _ => 0d
-    };
-}
-
-static bool IsBuildCompatible(IReadOnlyDictionary<ComponentType, Product> parts)
-{
-    parts.TryGetValue(ComponentType.CPU, out var cpu);
-    parts.TryGetValue(ComponentType.Mainboard, out var mainboard);
-    parts.TryGetValue(ComponentType.RAM, out var ram);
-    parts.TryGetValue(ComponentType.GPU, out var gpu);
-    parts.TryGetValue(ComponentType.PSU, out var psu);
-
-    if (!string.IsNullOrWhiteSpace(cpu?.TechnicalSpec?.Socket)
-        && !string.IsNullOrWhiteSpace(mainboard?.TechnicalSpec?.Socket)
-        && !string.Equals(cpu.TechnicalSpec.Socket.Trim(), mainboard.TechnicalSpec.Socket.Trim(), StringComparison.OrdinalIgnoreCase))
-        return false;
-
-    if (!string.IsNullOrWhiteSpace(mainboard?.TechnicalSpec?.RamType)
-        && !string.IsNullOrWhiteSpace(ram?.TechnicalSpec?.RamType))
-    {
-        var supportedRamTypes = mainboard.TechnicalSpec.RamType
-            .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        if (!supportedRamTypes.Contains(ram.TechnicalSpec.RamType.Trim(), StringComparer.OrdinalIgnoreCase))
-            return false;
-    }
-
-    if (psu?.TechnicalSpec is { } psuSpec)
-    {
-        var psuWattage = psuSpec.TdpWattage ?? 0;
-        var estimatedPower = (cpu?.TechnicalSpec?.TdpWattage ?? 0)
-            + (gpu?.TechnicalSpec?.TdpWattage ?? 0)
-            + 60;
-        if (psuWattage > 0 && estimatedPower > psuWattage)
-            return false;
-    }
-
-    return true;
-}
-
 // ==========================================================
 // DTO CLASSES
 // ==========================================================
 /// <summary>Parameters for generating a stocked PC build within a strict budget range.</summary>
 public sealed record BuildPcAiRequest(decimal Budget, string? Purpose, List<string>? CategoryTypes, string? Notes = null);
+
+internal sealed record BuildSuggestion(
+    BuildRecommendation? Recommendation,
+    string? Message,
+    [property: System.Text.Json.Serialization.JsonIgnore] bool InvalidRequest = false);
+
+internal sealed record BuildRecommendation(
+    IReadOnlyList<BuildRecommendationItem> Items, decimal TotalPrice, decimal Budget,
+    decimal MaxAllowedPrice, decimal BudgetUsagePercent, string Message);
+
+internal sealed record BuildRecommendationItem(
+    int Id, string Sku, string Name, string? Brand, string? ImageUrl, decimal Price,
+    decimal ListPrice, decimal? PromotionalPrice, DateTimeOffset? PromotionStartsAt, DateTimeOffset? PromotionEndsAt,
+    int StockQuantity, string CategoryType, string CategoryName, string? Socket,
+    string? RamType, int TdpWattage, int RecommendedPsu)
+{
+    public int Quantity => 1;
+    public decimal LineTotal => Price * Quantity;
+}
+
+internal sealed record PcPhysicalSpecs(
+    int? CapacityGb, int? MaxMemoryGb, int? GpuClearanceMm, int? CoolerClearanceMm,
+    int? CoolerHeightMm, int? RadiatorMm, int[] RadiatorSizes, int CpuLoadWatts);
 
 /// <summary>Records who confirmed an order and any operational note.</summary>
 public sealed record ConfirmOrderDto
@@ -7303,7 +7598,7 @@ public class CreateReviewDto
 
 public class CreateOrderDto
 {
-    public int? UserId { get; set; }
+    public decimal? ExpectedTotal { get; set; }
     public string? ShippingAddress { get; set; }
     public string? ReceiverPhone { get; set; }
     public string? ReceiverName { get; set; }
@@ -7312,6 +7607,11 @@ public class CreateOrderDto
     public string? VoucherCode { get; set; }
     public List<OrderItemDto>? Items { get; set; }
 }
+
+public sealed record CartAddRequest(List<OrderItemDto>? Items);
+public sealed record CartQuantityRequest(int? Quantity);
+public sealed record CartProductDto(int Id, string Sku, string Name, string? ImageUrl,
+    decimal Price, decimal ListPrice, int StockQuantity, int Quantity);
 
 public class OrderItemDto
 {
@@ -7326,11 +7626,15 @@ public class UpdateOrderStatusDto
     public string? Carrier { get; set; }
     public string? Note { get; set; }
     public string? ChangedByName { get; set; }
+    public string? DeliveryConfirmationSource { get; set; }
 }
+
+public sealed record ReconcileCodDto(decimal? Amount, string? Reference);
 
 public class AiConsultDto
 {
     public string? Message { get; set; }
+    public PcBuildChatContext? BuildContext { get; set; }
 }
 
 public class UpdateUserRoleDto

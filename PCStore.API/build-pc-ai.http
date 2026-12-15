@@ -1,6 +1,14 @@
 @baseUrl = http://localhost:5170
 
-### Build a stocked PC within the 105% budget ceiling
+### Confirm Gemini replies through the public consultation endpoint
+POST {{baseUrl}}/api/ai/consult
+Content-Type: application/json
+
+{
+  "message": "Xin chào, cửa hàng có thể tư vấn linh kiện PC không?"
+}
+
+### Build a stocked, compatible PC within the selected budget
 POST {{baseUrl}}/api/ai/build-recommendation
 Content-Type: application/json
 
@@ -17,4 +25,12 @@ Content-Type: application/json
     "PSU",
     "Case"
   ]
+}
+
+### Request the same structured recommendation through the chatbox
+POST {{baseUrl}}/api/ai/consult
+Content-Type: application/json
+
+{
+  "message": "cấu hình pc 100tre để chơi game"
 }

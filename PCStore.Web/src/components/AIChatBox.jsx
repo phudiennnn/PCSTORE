@@ -1,17 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import { Bot, Loader2, MessageCircle, Send, Sparkles, X } from 'lucide-react';
 import { aiService, getApiErrorMessage } from '../services/api';
+import { buildLineTotal, formatBuildPrice } from '../services/buildPricing';
 
 const welcomeMessage = {
   role: 'assistant',
   text: 'Xin chào! Tôi là trợ lý AI của PCSTORE. Bạn cần tư vấn linh kiện hay sản phẩm nào?',
 };
 
-export default function AIChatBox() {
+export default function AIChatBox({ onApplyBuild, canAddToCart = true }) {
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState([welcomeMessage]);
   const [input, setInput] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
+  const [applyError, setApplyError] = useState(null);
+  const buildContext = useRef(null);
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
 
@@ -32,10 +36,15 @@ export default function AIChatBox() {
     setMessages(current => [...current, { role: 'user', text: message }]);
     setIsSending(true);
     try {
-      const result = await aiService.consult(message);
+      const result = await aiService.consult(message, buildContext.current);
+      buildContext.current = result.buildContext ?? null;
       setMessages(current => [
         ...current,
-        { role: 'assistant', text: result.response || 'AI chưa có câu trả lời cho yêu cầu này.' },
+        {
+          role: 'assistant',
+          text: result.response || 'AI chưa có câu trả lời cho yêu cầu này.',
+          recommendation: result.recommendation,
+        },
       ]);
     } catch (error) {
       setMessages(current => [
@@ -45,6 +54,19 @@ export default function AIChatBox() {
     } finally {
       setIsSending(false);
       inputRef.current?.focus();
+    }
+  };
+
+  const applyRecommendation = async (recommendation, destination, index) => {
+    setIsApplying(true);
+    setApplyError(null);
+    try {
+      await onApplyBuild(recommendation.items, destination);
+      setIsOpen(false);
+    } catch (error) {
+      setApplyError({ index, text: getApiErrorMessage(error, 'Không thể sử dụng cấu hình này.') });
+    } finally {
+      setIsApplying(false);
     }
   };
 
@@ -88,15 +110,48 @@ export default function AIChatBox() {
                     <Bot className="h-4 w-4" />
                   </span>
                 )}
-                <p className={`max-w-[84%] whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-xs leading-relaxed ${
+                <div className={`min-w-0 max-w-[86%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${
                   message.role === 'user'
                     ? 'rounded-br-sm bg-blue-600 text-white'
                     : message.role === 'error'
                       ? 'rounded-bl-sm border border-rose-200 bg-rose-50 text-rose-700'
                       : 'rounded-bl-sm border border-slate-200 bg-white text-slate-700'
                 }`}>
-                  {message.text}
-                </p>
+                  <p className="whitespace-pre-wrap break-words">{message.text}</p>
+                  {message.recommendation && (
+                    <section aria-label="Cấu hình PC đề xuất" className="mt-2 rounded-xl border border-blue-100 bg-blue-50/50 p-2.5">
+                      <dl className="divide-y divide-slate-200">
+                        {message.recommendation.items.map(item => (
+                          <div key={item.id} className="grid grid-cols-[1fr_auto] gap-2 py-1.5">
+                            <dt className="min-w-0 break-words text-slate-800">{item.name}<span className="ml-1 text-slate-500">×{item.quantity ?? 1}</span></dt>
+                            <dd className="whitespace-nowrap font-semibold tabular-nums">{formatBuildPrice(item.lineTotal ?? buildLineTotal(item.price, item.quantity))}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                      <div className="mt-1 flex justify-between gap-2 border-t border-blue-200 pt-1.5 font-bold text-blue-900">
+                        <span>Tổng tiền</span>
+                        <span>{formatBuildPrice(message.recommendation.totalPrice)}</span>
+                      </div>
+                      <p className="text-[10px] text-slate-500">
+                        Ngân sách {formatBuildPrice(message.recommendation.budget)}
+                        {' · '}Còn {formatBuildPrice(message.recommendation.budget - message.recommendation.totalPrice)}
+                      </p>
+                      <div className="mt-2 grid gap-1.5">
+                        <button type="button" disabled={isApplying}
+                          onClick={() => applyRecommendation(message.recommendation, 'builder', index)}
+                          className="rounded-lg border border-blue-600 bg-white px-2 py-1.5 font-bold text-blue-700 disabled:opacity-50">
+                          Thêm vào Build PC
+                        </button>
+                        <button type="button" disabled={isApplying || !canAddToCart}
+                          onClick={() => applyRecommendation(message.recommendation, 'cart', index)}
+                          className="rounded-lg bg-blue-700 px-2 py-1.5 font-bold text-white disabled:opacity-50">
+                          Thêm vào giỏ hàng
+                        </button>
+                      </div>
+                      {applyError?.index === index && <p role="alert" className="mt-1.5 text-rose-700">{applyError.text}</p>}
+                    </section>
+                  )}
+                </div>
               </div>
             ))}
             {isSending && (

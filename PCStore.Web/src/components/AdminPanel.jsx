@@ -1,10 +1,10 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { ArrowLeft, BarChart3, Users, Package, FolderTree, Settings, Database, Loader2, X, Save, Search, Pencil, Eye, EyeOff, Tag, ImagePlus, Plus, Minus, ClipboardList, KeyRound, UserPlus, ShieldCheck, FileClock, Download, RefreshCw, UserRound, CircleHelp } from 'lucide-react';
+import { BarChart3, Users, Package, FolderTree, Settings, Database, Loader2, X, Save, Search, Pencil, Eye, EyeOff, Tag, ImagePlus, Plus, Minus, ClipboardList, KeyRound, UserPlus, ShieldCheck, FileClock, Download, RefreshCw } from 'lucide-react';
 import { adminService, orderService, getApiErrorMessage } from '../services/api';
-import FaqAdminSection from './FaqAdminSection';
-import SettingsWorkspace from './SettingsWorkspace';
 import OrderDocumentPreview from './OrderDocumentPreview';
 import CustomerLookup from './CustomerLookup';
+import WorkspaceLayout from './WorkspaceLayout';
+import { deliveryConfirmationLabels } from '../services/orderDelivery';
 import './AdminPanel.css';
 
 const TABS = [
@@ -21,7 +21,6 @@ const TABS = [
   { id: 'permissions', label: 'Phân quyền', icon: ShieldCheck },
   { id: 'audit-logs', label: 'Nhật ký hoạt động', icon: FileClock },
   { id: 'settings', label: 'Cấu hình', icon: Settings },
-  { id: 'faqs', label: 'Quản lý FAQ', icon: CircleHelp, adminOnly: true },
   { id: 'backup', label: 'Sao lưu', icon: Database },
 ];
 
@@ -189,9 +188,8 @@ function AdminEmptyState({ title, description, icon: Icon = Package }) {
   );
 }
 
-export default function AdminPanel({ onClose, staffName = 'Nhân viên', currentUserId, catalogOnly = false, permissions = [], isAdministrator = false }) {
+export default function AdminPanel({ onClose, staffName = 'Nhân viên', currentUser, onUserUpdated, onLogout, catalogOnly = false, permissions = [], isAdministrator = false }) {
   const [tab, setTab] = useState(catalogOnly ? 'products' : 'stats');
-  const [sectionRevision, setSectionRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [stats, setStats] = useState(null);
   const [reportRevision, setReportRevision] = useState(0);
@@ -239,7 +237,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
   const [settings, setSettings] = useState([]);
   const [systemConfiguration, setSystemConfiguration] = useState({
     database: { host: '', port: 5432, database: '', username: '', password: '' },
-    ai: { apiKey: '', model: 'gemini-3.8-flash', temperature: 0.7, maxTokens: 1024, ragTopK: 5, ragThreshold: 0.65 },
+    ai: { apiKey: '', model: 'gemini-3.5-flash-lite', temperature: 0.7, maxTokens: 1024, ragTopK: 5, ragThreshold: 0.65 },
   });
   const [systemConfigurationStatus, setSystemConfigurationStatus] = useState(null);
   const [configurationHealth, setConfigurationHealth] = useState({ database: null, ai: null });
@@ -302,12 +300,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
       reportLoadStartedAt.current = null;
       setLoading(false);
       setMsg('Ngày bắt đầu không được lớn hơn ngày kết thúc.');
-      return;
-    }
-    if (t === 'faqs') {
-      setSectionRevision(value => value + 1);
-      setLoading(false);
-      setMsg('');
       return;
     }
     setLoading(true);
@@ -1199,10 +1191,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
   const handleSaveSystemConfiguration = async () => {
     setConfigurationAction('save');
     try {
-      const result = await adminService.updateSystemConfiguration({
-        ...systemConfiguration,
-        ai: { ...systemConfiguration.ai, apiKey: '', model: '' },
-      });
+      const result = await adminService.updateSystemConfiguration(systemConfiguration);
       const configuration = await adminService.getSystemConfiguration();
       setSystemConfigurationStatus(configuration);
       setSystemConfiguration(current => ({
@@ -1300,105 +1289,47 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
       ? 'border-rose-800 bg-rose-950/30 text-rose-200'
       : 'border-cyan-950 bg-[#111a2e] text-slate-400';
 
+  const visibleTabs = TABS.filter(item => {
+    if (catalogOnly && !['products', 'inventory', 'promotions', 'categories', 'orders', 'order-requests'].includes(item.id)) return false;
+    const moduleByTab = {
+      stats: 'reports', orders: 'orders', 'order-requests': 'orders', customers: 'customers',
+      products: 'catalog', categories: 'catalog', inventory: 'inventory', promotions: 'promotions',
+      users: 'employees', accounts: 'accounts', permissions: 'permissions', 'audit-logs': 'auditlogs',
+      settings: 'settings', backup: 'backup',
+    };
+    return isAdministrator || permissions.some(permission => permission.module === moduleByTab[item.id]
+      && permission.action === 'view'
+      && permission.isAllowed);
+  });
   const activeTab = TABS.find(item => item.id === tab) ?? TABS[0];
   const latestRestorableBackup = backups.find(backup => !backup.isSafetyBackup);
 
   return (
-    <div className="admin-workspace fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-2 backdrop-blur-sm sm:p-4">
-      <div className="flex h-[92vh] max-h-[92vh] w-full max-w-[1500px] overflow-hidden rounded-[30px] border border-slate-200 bg-[#edf3ff] shadow-[0_35px_90px_rgba(15,23,42,0.18)]">
-        <aside className="flex w-[68px] shrink-0 flex-col border-r border-slate-200 bg-white/80 p-2 sm:w-[240px] sm:p-4">
-          <div className="mb-6 flex items-center gap-3">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-700 via-cyan-500 to-sky-300 shadow-lg shadow-blue-500/30">
-              <ShieldCheck className="h-5 w-5 text-white" />
-            </span>
-            <div className="hidden min-w-0 sm:block">
-              <p className="text-[9px] font-black uppercase tracking-[0.24em] text-sky-700">PCSTORE · WORKSPACE</p>
-              <h2 className="truncate text-lg font-black leading-tight tracking-tight text-slate-900">Trung tâm quản trị</h2>
-            </div>
-          </div>
-
-          <p className="mb-4 hidden px-2 text-[10px] font-black uppercase tracking-[0.18em] text-slate-500 sm:block">Không gian của bạn</p>
-
-          <nav className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
-            {TABS.filter(item => {
-              if (item.adminOnly && !isAdministrator) return false;
-              if (catalogOnly && !['products', 'inventory', 'promotions', 'categories', 'orders', 'order-requests'].includes(item.id)) return false;
-              const moduleByTab = {
-                stats: 'reports', orders: 'orders', 'order-requests': 'orders', customers: 'customers',
-                products: 'catalog', categories: 'catalog', inventory: 'inventory', promotions: 'promotions',
-                users: 'employees', accounts: 'accounts', permissions: 'permissions', 'audit-logs': 'auditlogs',
-                settings: 'settings', backup: 'backup',
-              };
-              return isAdministrator || permissions.some(permission => permission.module === moduleByTab[item.id]
-                && permission.action === 'view'
-                && permission.isAllowed);
-            }).map(t => {
-              const Icon = t.icon;
-              const isActive = tab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTab(t.id)}
-                  title={t.label}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`flex w-full items-center justify-center gap-2 rounded-2xl px-1.5 py-2.5 text-left text-sm font-semibold transition sm:justify-between sm:px-3 ${isActive ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-[0_12px_20px_rgba(59,130,246,0.2)]' : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'}`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <span className={`flex h-7 w-7 items-center justify-center rounded-xl ${isActive ? 'bg-white/10 text-white' : 'bg-slate-100 text-slate-500'}`}>
-                      <Icon className="h-3.5 w-3.5" />
-                    </span>
-                    <span className="hidden truncate sm:inline">{t.label}</span>
-                  </span>
-                  {isActive && <span className="hidden text-[10px] font-black uppercase tracking-[0.16em] text-blue-100 sm:inline">ON</span>}
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="mt-3 border-t border-slate-200 pt-3 text-sm text-slate-600">
-            <div className="mb-2 flex items-center justify-center gap-2 rounded-xl bg-slate-100 px-2 py-2.5 sm:justify-start sm:px-3">
-              <UserRound className="h-4 w-4 shrink-0 text-blue-600" />
-              <span className="hidden truncate text-xs font-semibold text-slate-700 sm:inline">{staffName}</span>
-            </div>
-            <button type="button" onClick={onClose} className="flex w-full items-center justify-center gap-2 rounded-xl px-2 py-2.5 text-xs font-semibold transition hover:bg-blue-50 hover:text-blue-700 sm:justify-start sm:px-3" aria-label="Về cửa hàng">
-              <ArrowLeft className="h-4 w-4 shrink-0" />
-              <span className="hidden sm:inline">Về cửa hàng</span>
-            </button>
-          </div>
-        </aside>
-
-        <main className="flex min-w-0 flex-1 flex-col bg-[#edf3ff]">
-          <header className="flex items-center justify-between gap-3 border-b border-slate-200 bg-[linear-gradient(135deg,#081827_0%,#10253f_38%,#173d63_100%)] px-3 py-3 text-white sm:px-5 sm:py-4">
-            <div className="min-w-0">
-              <p className="text-[9px] font-black uppercase tracking-[0.22em] text-cyan-300">PCSTORE · ADMIN WORKSPACE</p>
-              <p className="mt-0.5 truncate text-xs font-semibold text-slate-100 sm:text-sm">Xin chào, {staffName}. Chọn khu vực quản trị để bắt đầu.</p>
-            </div>
-            <div className="flex shrink-0 items-center gap-2 sm:gap-3">
-              <span className="hidden items-center gap-2 rounded-xl border border-emerald-400/20 bg-emerald-400/10 px-3 py-2 text-[11px] font-semibold text-emerald-200 sm:inline-flex">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                Đang làm việc
-              </span>
-              <button type="button" onClick={onClose} className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-2.5 py-2 text-[11px] font-semibold text-slate-100 transition hover:bg-white/10 sm:px-3">
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Về cửa hàng</span>
-              </button>
-            </div>
-          </header>
-
-          <div className="flex-1 overflow-y-auto px-3 py-4 text-xs text-slate-700 sm:px-5 sm:py-5">
-            <div className="mb-5 flex items-center justify-between gap-3 rounded-[26px] border border-slate-200/80 bg-white/85 p-4 shadow-[0_12px_28px_rgba(148,163,184,0.12)] backdrop-blur-sm">
-              <div>
-                <p className="text-[10px] font-black uppercase tracking-[0.18em] text-blue-600">Bảng điều khiển</p>
-                <h1 className="mt-1 text-[26px] font-black tracking-tight text-slate-900">{activeTab.label}</h1>
-                <p className="mt-1 text-sm text-slate-500">Theo dõi và xử lý công việc tại một nơi.</p>
-              </div>
-              <button type="button" onClick={() => loadTab(tab)} disabled={loading} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-600 shadow-sm transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50">
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                Làm mới
-              </button>
-            </div>
-
+    <WorkspaceLayout
+      className="admin-workspace text-xs text-slate-700"
+      title={catalogOnly ? 'Sản phẩm & danh mục' : 'Trung tâm quản trị'}
+      backLabel={catalogOnly ? 'Về trung tâm làm việc' : undefined}
+      workspaceIcon={ShieldCheck}
+      staffName={staffName}
+      currentUser={currentUser}
+      onUserUpdated={onUserUpdated}
+      onLogout={onLogout}
+      onClose={onClose}
+      tabs={visibleTabs}
+      tab={tab}
+      activeLabel={activeTab.label}
+      onTabChange={setTab}
+      onReload={() => loadTab(tab)}
+      loading={loading}
+      overlays={documentOrder && (
+        <OrderDocumentPreview
+          orderId={documentOrder.orderId}
+          documentType={documentOrder.documentType}
+          staffName={staffName}
+          onClose={() => setDocumentOrder(null)}
+        />
+      )}
+    >
             {msg && <div role="status" className="mb-4 flex items-start justify-between gap-3 rounded-2xl border border-blue-100 bg-blue-50 px-4 py-3 text-xs font-medium text-blue-800 shadow-sm"><span>{msg}</span><button type="button" onClick={() => setMsg('')} aria-label="Đóng thông báo" className="shrink-0 text-blue-500 hover:text-blue-800"><X className="h-4 w-4" /></button></div>}
 
             {loading ? (
@@ -1728,6 +1659,11 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           <span className="font-bold text-cyan-400">{o.orderCode}</span>
                           <span className="text-slate-500 ml-2">{o.receiverName} • {o.totalAmount?.toLocaleString('vi-VN')}đ</span>
                           <span className="ml-2 px-2 py-0.5 rounded bg-cyan-950 text-cyan-300 text-[10px]">{ORDER_STATUS_LABELS[o.status] || o.status}</span>
+                          {o.status === 'Completed' && o.paymentMethod === 'COD' && (
+                            <span className="ml-2 rounded bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                              {o.isPaid ? 'Đã đối soát COD' : 'Chờ đối soát COD'}
+                            </span>
+                          )}
                         </div>
                         <div className="flex gap-1">
                           {(o.status === 'Pending'
@@ -1735,7 +1671,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                             : o.status === 'Confirmed'
                               ? ['Shipping']
                               : o.status === 'Shipping'
-                                ? ['Completed', 'DeliveryFailed']
+                                ? ['DeliveryFailed']
                                 : []).map(st => (
                             <button
                               key={st}
@@ -1748,11 +1684,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                                 ? (confirmingOrderId === o.id ? 'Đang kiểm kho...' : 'Xác nhận đơn hàng')
                                 : st === 'Shipping'
                                   ? 'Bàn giao vận chuyển'
-                                  : st === 'Completed'
-                                    ? 'Giao thành công'
-                                    : st === 'DeliveryFailed'
-                                      ? 'Giao thất bại · Hoàn kho'
-                                      : 'Hủy đơn'}
+                                  : 'Giao thất bại · Hoàn kho'}
                             </button>
                           ))}
                           {(o.status === 'Confirmed' || o.status === 'Shipping') && (
@@ -1779,6 +1711,9 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                                 {history.changedByName && ` · ${history.changedByName}`}
                                 {history.carrier && ` · ${history.carrier}`}
                                 {history.trackingNumber && ` · ${history.trackingNumber}`}
+                                {deliveryConfirmationLabels[history.deliveryConfirmationSource] && (
+                                  <p className="mt-0.5">Nguồn xác nhận: {deliveryConfirmationLabels[history.deliveryConfirmationSource]}</p>
+                                )}
                                 {history.note && <p className="mt-0.5">Ghi chú: {history.note}</p>}
                               </li>
                             ))}
@@ -2429,7 +2364,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           <label className="text-[10px] text-slate-400">Vai trò
                             <select
                               value={selectedAccount.role}
-                              disabled={selectedAccount.id === currentUserId || selectedAccount.isProtectedAdmin || accountActionLoading}
+                              disabled={selectedAccount.id === currentUser?.id || selectedAccount.isProtectedAdmin || accountActionLoading}
                               onChange={event => handleAccountRoleChange(selectedAccount, event.target.value)}
                               className="mt-1 block rounded border border-cyan-900 bg-[#0c1424] px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
                             >
@@ -2441,7 +2376,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           </label>
                           <button
                             type="button"
-                            disabled={selectedAccount.id === currentUserId || selectedAccount.isProtectedAdmin || accountActionLoading}
+                            disabled={selectedAccount.id === currentUser?.id || selectedAccount.isProtectedAdmin || accountActionLoading}
                             onClick={() => handleAccountStatusToggle(selectedAccount)}
                             className={`rounded border px-3 py-2 text-[10px] font-bold disabled:opacity-50 ${selectedAccount.isActive ? 'border-rose-800 bg-rose-950 text-rose-200' : 'border-emerald-800 bg-emerald-950 text-emerald-200'}`}
                           >
@@ -2449,7 +2384,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           </button>
                           <button
                             type="button"
-                            disabled={selectedAccount.id === currentUserId || selectedAccount.isProtectedAdmin || accountActionLoading}
+                            disabled={selectedAccount.id === currentUser?.id || selectedAccount.isProtectedAdmin || accountActionLoading}
                             onClick={() => handleResetAccountPassword(selectedAccount)}
                             className="flex items-center gap-1 rounded border border-amber-700 bg-amber-950 px-3 py-2 text-[10px] font-bold text-amber-200 disabled:opacity-50"
                           >
@@ -2457,7 +2392,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           </button>
                         </div>
                       </div>
-                      {selectedAccount.id === currentUserId && <p className="mt-3 rounded-lg border border-amber-800 bg-amber-950/50 p-2 text-[10px] text-amber-200">Không thể đổi vai trò, khóa hoặc đặt lại mật khẩu của Admin đang đăng nhập.</p>}
+                      {selectedAccount.id === currentUser?.id && <p className="mt-3 rounded-lg border border-amber-800 bg-amber-950/50 p-2 text-[10px] text-amber-200">Không thể đổi vai trò, khóa hoặc đặt lại mật khẩu của Admin đang đăng nhập.</p>}
                       {selectedAccount.isProtectedAdmin && <p className="mt-3 rounded-lg border border-amber-800 bg-amber-950/50 p-2 text-[10px] text-amber-200">Tài khoản Admin bảo vệ: quyền Admin không thể thay đổi; các thao tác đổi vai trò, khóa và đặt lại mật khẩu đều bị khóa.</p>}
                     </article>
                   )}
@@ -2473,7 +2408,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                               <span className="font-bold text-white">{account.fullName}</span>
                               <span className={`rounded px-2 py-0.5 text-[10px] font-bold ${account.role === 'Admin' ? 'bg-violet-950 text-violet-300' : account.role === 'Manager' ? 'bg-amber-950 text-amber-300' : account.role === 'Staff' ? 'bg-cyan-950 text-cyan-300' : 'bg-slate-800 text-slate-300'}`}>{account.role}</span>
                               <span className={`text-[10px] ${account.isActive ? 'text-emerald-400' : 'text-rose-400'}`}>{account.isActive ? 'Đang hoạt động' : 'Đang khóa'}</span>
-                              {account.id === currentUserId && <span className="rounded bg-amber-950 px-2 py-0.5 text-[9px] text-amber-200">Tài khoản hiện tại</span>}
+                              {account.id === currentUser?.id && <span className="rounded bg-amber-950 px-2 py-0.5 text-[9px] text-amber-200">Tài khoản hiện tại</span>}
                             </div>
                             <p className="mt-1 text-[11px] text-slate-400">{account.email} · {account.phoneNumber || 'Chưa có số điện thoại'}</p>
                           </div>
@@ -2735,27 +2670,178 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                 </section>
               )}
 
-              {tab === 'faqs' && <FaqAdminSection refreshKey={sectionRevision} />}
-
               {tab === 'settings' && (
-                <SettingsWorkspace
-                  systemConfiguration={systemConfiguration}
-                  updateField={updateSystemConfigurationField}
-                  status={systemConfigurationStatus}
-                  health={configurationHealth}
-                  action={configurationAction}
-                  onTestDatabase={handleTestSystemDatabase}
-                  onTestLegacyAi={handleTestSystemAi}
-                  onCancel={handleCancelSystemConfiguration}
-                  onSaveSystem={handleSaveSystemConfiguration}
-                  legacySettings={settings.filter(setting => setting.key !== 'system.ai.api-key' && setting.key !== 'system.ai.model')}
-                  onChangeLegacy={(index, value) => {
-                    const updated = [...settings];
-                    updated[index] = { ...settings[index], value };
-                    setSettings(updated);
-                  }}
-                  onSaveLegacy={handleSaveSettings}
-                />
+                <div className="space-y-5">
+                  <section className="rounded-2xl border border-cyan-900 bg-[#0a1220] p-4 sm:p-5">
+                    <div className="mb-4 flex items-center gap-3">
+                      <Database className="h-5 w-5 text-cyan-300" />
+                      <div>
+                        <h3 className="font-bold text-white">Kết nối PostgreSQL</h3>
+                        <p className="text-[11px] text-slate-400">
+                          {systemConfigurationStatus?.databaseManaged
+                            ? 'PostgreSQL được cấu hình bằng biến môi trường triển khai.'
+                            : 'Thông tin bí mật được mã hóa; để trống mật khẩu để giữ mật khẩu đã lưu.'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {[
+                        ['Host', 'host', 'text'],
+                        ['Port', 'port', 'number'],
+                        ['Tên database', 'database', 'text'],
+                        ['Username', 'username', 'text'],
+                        ['Mật khẩu', 'password', 'password'],
+                      ].map(([label, field, type]) => (
+                        <label key={field} className="space-y-1 text-xs font-semibold text-slate-300">
+                          <span>{label}</span>
+                          <input
+                            type={type}
+                            disabled={systemConfigurationStatus?.databaseManaged}
+                            min={type === 'number' ? 1 : undefined}
+                            max={type === 'number' ? 65535 : undefined}
+                            value={systemConfiguration.database[field]}
+                            onChange={event => updateSystemConfigurationField(
+                              'database',
+                              field,
+                              type === 'number' ? Number(event.target.value) : event.target.value,
+                            )}
+                            placeholder={field === 'password' && systemConfigurationStatus?.databasePasswordConfigured ? 'Đã lưu (để trống để giữ nguyên)' : ''}
+                            className="w-full rounded-lg border border-cyan-950 bg-[#111a2e] px-3 py-2 text-sm text-white outline-none focus:border-cyan-500"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    {systemConfigurationStatus?.databaseConnectionChangePendingRestart && (
+                      <p className="mt-3 rounded-lg border border-amber-800 bg-amber-950/30 p-3 text-xs text-amber-200">
+                        Thay đổi database đang chờ áp dụng. Cần khởi động lại API; kết nối hiện tại vẫn đang hoạt động.
+                      </p>
+                    )}
+                    {configurationHealth.database && (
+                      <p className={`mt-3 rounded-lg border p-3 text-xs ${healthStatusClass(configurationHealth.database)}`}>
+                        {configurationHealth.database.message}
+                        {configurationHealth.database.latencyMs != null && ` (${Math.round(configurationHealth.database.latencyMs)} ms)`}
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleTestSystemDatabase}
+                      disabled={Boolean(configurationAction)}
+                      className="mt-4 rounded-lg border border-cyan-700 px-4 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-950 disabled:opacity-50"
+                    >
+                      {configurationAction === 'database' ? 'Đang kiểm tra...' : 'Kiểm tra kết nối database'}
+                    </button>
+                  </section>
+
+                  <section className="rounded-2xl border border-cyan-900 bg-[#0a1220] p-4 sm:p-5">
+                    <div className="mb-4 flex items-center gap-3">
+                      <KeyRound className="h-5 w-5 text-cyan-300" />
+                      <div>
+                        <h3 className="font-bold text-white">Nhà cung cấp AI và tham số RAG</h3>
+                        <p className="text-[11px] text-slate-400">API Key không được trả về giao diện; nhập key mới nếu muốn thay key đã lưu.</p>
+                      </div>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      <label className="space-y-1 text-xs font-semibold text-slate-300 sm:col-span-2">
+                        <span>LLM API Key {systemConfigurationStatus?.aiApiKeyConfigured ? '(đã cấu hình)' : '(chưa cấu hình)'}</span>
+                        <input
+                          type="password"
+                          autoComplete="new-password"
+                          value={systemConfiguration.ai.apiKey}
+                          onChange={event => updateSystemConfigurationField('ai', 'apiKey', event.target.value)}
+                          placeholder={systemConfigurationStatus?.aiApiKeyConfigured ? 'Để trống để giữ key đã lưu' : 'Nhập API Key'}
+                          className="w-full rounded-lg border border-cyan-950 bg-[#111a2e] px-3 py-2 text-sm text-white outline-none focus:border-cyan-500"
+                        />
+                      </label>
+                      {[
+                        ['Model', 'model', 'text', undefined, undefined],
+                        ['Temperature', 'temperature', 'number', 0, 2],
+                        ['Số token tối đa', 'maxTokens', 'number', 1, 8192],
+                        ['RAG Top-K', 'ragTopK', 'number', 1, 100],
+                        ['RAG Threshold', 'ragThreshold', 'number', 0, 1],
+                      ].map(([label, field, type, min, max]) => (
+                        <label key={field} className="space-y-1 text-xs font-semibold text-slate-300">
+                          <span>{label}</span>
+                          <input
+                            type={type}
+                            min={min}
+                            max={max}
+                            step={field === 'temperature' || field === 'ragThreshold' ? 0.05 : 1}
+                            value={systemConfiguration.ai[field]}
+                            onChange={event => updateSystemConfigurationField(
+                              'ai',
+                              field,
+                              type === 'number' ? Number(event.target.value) : event.target.value,
+                            )}
+                            className="w-full rounded-lg border border-cyan-950 bg-[#111a2e] px-3 py-2 text-sm text-white outline-none focus:border-cyan-500"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    {configurationHealth.ai && (
+                      <p className={`mt-3 rounded-lg border p-3 text-xs ${healthStatusClass(configurationHealth.ai)}`}>
+                        {configurationHealth.ai.message}
+                        {configurationHealth.ai.latencyMs != null && ` (${Math.round(configurationHealth.ai.latencyMs)} ms)`}
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleTestSystemAi}
+                      disabled={Boolean(configurationAction)}
+                      className="mt-4 rounded-lg border border-cyan-700 px-4 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-950 disabled:opacity-50"
+                    >
+                      {configurationAction === 'ai' ? 'Đang kiểm tra...' : 'Kiểm tra API AI'}
+                    </button>
+                    <p className="mt-3 text-[10px] leading-relaxed text-slate-500">
+                      Các tham số RAG được lưu để cấu hình truy xuất; thao tác lưu áp dụng ngay cho tư vấn AI, còn đổi database cần khởi động lại API.
+                    </p>
+                  </section>
+
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={handleCancelSystemConfiguration}
+                      disabled={Boolean(configurationAction)}
+                      className="rounded-lg border border-slate-700 px-4 py-2 text-xs font-bold text-slate-300 disabled:opacity-50"
+                    >
+                      Hủy thay đổi
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveSystemConfiguration}
+                      disabled={Boolean(configurationAction)}
+                      className="flex items-center gap-2 rounded-lg bg-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
+                    >
+                      {configurationAction === 'save' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                      Lưu cấu hình hệ thống
+                    </button>
+                  </div>
+
+                  {settings.length > 0 && (
+                    <details className="rounded-xl border border-cyan-950 p-4">
+                      <summary className="cursor-pointer text-sm font-bold text-slate-300">Cấu hình phụ</summary>
+                      <div className="mt-4 space-y-3">
+                        {settings.map((setting, index) => (
+                          <div key={setting.key} className="flex items-center gap-3">
+                            <label htmlFor={`legacy-setting-${index}`} className="w-32 break-all text-xs font-bold text-slate-400">{setting.key}</label>
+                            <input
+                              id={`legacy-setting-${index}`}
+                              value={setting.value}
+                              onChange={event => {
+                                const updated = [...settings];
+                                updated[index] = { ...setting, value: event.target.value };
+                                setSettings(updated);
+                              }}
+                              className="flex-1 rounded border border-cyan-950 bg-[#111a2e] px-3 py-1.5 text-sm"
+                            />
+                          </div>
+                        ))}
+                        <button onClick={handleSaveSettings} className="flex items-center gap-2 rounded-xl bg-cyan-400 px-4 py-2 font-bold text-slate-950">
+                          <Save className="h-4 w-4" /> Lưu cấu hình phụ
+                        </button>
+                      </div>
+                    </details>
+                  )}
+                </div>
               )}
 
               {tab === 'backup' && (
@@ -2891,17 +2977,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
               )}
             </>
           )}
-        </div>
-      </main>
-    </div>
-    {documentOrder && (
-      <OrderDocumentPreview
-        orderId={documentOrder.orderId}
-        documentType={documentOrder.documentType}
-        staffName={staffName}
-        onClose={() => setDocumentOrder(null)}
-      />
-    )}
-  </div>
+    </WorkspaceLayout>
   );
 }

@@ -1,21 +1,25 @@
 import { useState, useEffect } from 'react';
-import { Package, Users, Headphones, Loader2, X, Printer, Eye, CheckCircle2, ClipboardList, Truck, Cpu, FolderTree, Search, RefreshCw, CircleCheck, Wallet, ArrowUpRight, BriefcaseBusiness, ArrowLeft, UserRound, KeyRound, LogOut } from 'lucide-react';
+import { Package, Users, Headphones, Loader2, X, Printer, Eye, CheckCircle2, ClipboardList, Truck, Cpu, FolderTree, Search, CircleCheck, Wallet } from 'lucide-react';
 import { staffService, orderService, getApiErrorMessage } from '../services/api';
 import OrderDocumentPreview from './OrderDocumentPreview';
 import CustomerLookup from './CustomerLookup';
 import StaffCompatibilityTool from './StaffCompatibilityTool';
-import ProfileModal from './ProfileModal';
+import WorkspaceLayout from './WorkspaceLayout';
+import { deliveryConfirmationLabels } from '../services/orderDelivery';
 
 const TABS = [
   { id: 'orders', label: 'Xử lý đơn', icon: Package },
   { id: 'warehouse', label: 'Phiếu xuất kho', icon: ClipboardList },
   { id: 'delivery', label: 'Đang vận chuyển', icon: Truck },
+  { id: 'cod', label: 'Đối soát COD', icon: Wallet },
   { id: 'compatibility', label: 'Tương thích PC', icon: Cpu },
   { id: 'customers', label: 'Tra cứu KH', icon: Users },
   { id: 'support', label: 'Hỗ trợ KT', icon: Headphones },
 ];
 
 const CARRIERS = ['GHN', 'GHTK', 'Viettel Post', 'J&T Express', 'VNPost', 'Khác'];
+const ORDER_QUEUE_STATUS = { orders: 'Pending', warehouse: 'Confirmed', delivery: 'Shipping', cod: 'Completed' };
+const loadOrderQueue = tab => orderService.getAllOrders(ORDER_QUEUE_STATUS[tab], { pendingCod: tab === 'cod' || undefined });
 const ORDER_STATUS_LABELS = {
   Pending: 'Chờ xử lý',
   Confirmed: 'Đã xác nhận / Đang đóng gói',
@@ -27,7 +31,6 @@ const ORDER_STATUS_LABELS = {
 
 export default function StaffPanel({ onClose, staffName = 'Nhân viên', currentUser, onUserUpdated, onLogout, canLookupCustomers = false, onManageCatalog, permissions = [] }) {
   const [tab, setTab] = useState('orders');
-  const [profileSection, setProfileSection] = useState(null);
   const [loading, setLoading] = useState(false);
   const [orders, setOrders] = useState([]);
   const [tickets, setTickets] = useState([]);
@@ -37,14 +40,19 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
   const [confirmingOrderId, setConfirmingOrderId] = useState(null);
   const [updatingOrderId, setUpdatingOrderId] = useState(null);
   const [statusDrafts, setStatusDrafts] = useState({});
+  const canUpdateOrders = permissions.some(permission => permission.module === 'orders'
+    && permission.action === 'update' && permission.isAllowed);
+  const canRecordDelivery = canUpdateOrders && permissions.some(permission => permission.module === 'delivery'
+    && permission.action === 'update' && permission.isAllowed);
+  const canReconcileCod = permissions.some(permission => permission.module === 'orders'
+    && permission.action === 'view' && permission.isAllowed)
+    && permissions.some(permission => permission.module === 'cod' && permission.action === 'update' && permission.isAllowed);
   const [orderSearch, setOrderSearch] = useState('');
 
   const loadTab = async (t) => {
     setLoading(true);
     try {
-      if (t === 'orders') setOrders(await orderService.getAllOrders('Pending'));
-      if (t === 'warehouse') setOrders(await orderService.getAllOrders('Confirmed'));
-      if (t === 'delivery') setOrders(await orderService.getAllOrders('Shipping'));
+      if (Object.hasOwn(ORDER_QUEUE_STATUS, t)) setOrders(await loadOrderQueue(t));
       if (t === 'support') setTickets(await staffService.getSupportTickets());
     } catch (error) { setMsg(getApiErrorMessage(error, 'Không thể tải dữ liệu khu vực làm việc.')); }
     finally { setLoading(false); }
@@ -53,7 +61,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
   useEffect(() => { const run = async () => { await loadTab(tab); }; run(); }, [tab]);
 
   useEffect(() => {
-    if (!['orders', 'warehouse', 'delivery'].includes(tab)) return undefined;
+    if (!Object.hasOwn(ORDER_QUEUE_STATUS, tab)) return undefined;
     let active = true;
     let connection;
     const connect = async () => {
@@ -67,19 +75,17 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
             setMsg('Có đơn hàng mới, nhưng không tải lại được danh sách.');
           }
         }, async () => {
-          if (!active) return;
+          if (!active || tab === 'cod') return;
           setMsg('Đơn hàng đã được xác nhận và chuyển vào hàng đợi xuất kho.');
           try {
-            const status = tab === 'warehouse' ? 'Confirmed' : tab === 'delivery' ? 'Shipping' : 'Pending';
-            setOrders(await orderService.getAllOrders(status));
+            setOrders(await loadOrderQueue(tab));
           } catch {
             setMsg('Đơn đã xác nhận nhưng không tải lại được danh sách.');
           }
         }, async () => {
           if (!active) return;
           try {
-            const status = tab === 'warehouse' ? 'Confirmed' : tab === 'delivery' ? 'Shipping' : 'Pending';
-            setOrders(await orderService.getAllOrders(status));
+            setOrders(await loadOrderQueue(tab));
           } catch {
             setMsg('Đơn hàng đã đổi trạng thái nhưng không tải lại được danh sách.');
           }
@@ -137,11 +143,16 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
     let updated = false;
     try {
       const result = await orderService.updateStatus(order.id, status, {
-        trackingNumber: draft.trackingNumber,
-        carrier: draft.carrier,
+        trackingNumber: status === 'Shipping' ? draft.trackingNumber : undefined,
+        carrier: status === 'Shipping' ? draft.carrier : undefined,
+        deliveryConfirmationSource: status === 'Completed' ? draft.deliveryConfirmationSource : undefined,
         note: draft.note,
         changedByName: staffName
       });
+      if (result.simulated) {
+        setMsg(result.message);
+        return;
+      }
       updated = true;
       setOrders(current => current.filter(item => item.id !== order.id));
       setMsg(result.emailWarning
@@ -154,11 +165,25 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
     }
     if (updated) {
       try {
-        const queryStatus = tab === 'warehouse' ? 'Confirmed' : tab === 'delivery' ? 'Shipping' : 'Pending';
-        setOrders(await orderService.getAllOrders(queryStatus));
+        setOrders(await loadOrderQueue(tab));
       } catch (error) {
         setMsg(`Đã cập nhật trạng thái đơn ${order.orderCode}, nhưng không tải lại được danh sách: ${getApiErrorMessage(error, 'lỗi tải dữ liệu')}`);
       }
+    }
+  };
+
+  const handleReconcileCod = async (event, order) => {
+    event.preventDefault();
+    const draft = statusDrafts[order.id];
+    setUpdatingOrderId(order.id);
+    try {
+      const result = await orderService.reconcileCod(order.id, Number(draft.codReceived), draft.codReference);
+      setOrders(current => current.filter(item => item.id !== order.id));
+      setMsg(result.message);
+    } catch (error) {
+      setMsg(getApiErrorMessage(error, 'Không thể đối soát COD.'));
+    } finally {
+      setUpdatingOrderId(null);
     }
   };
 
@@ -167,6 +192,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
   };
 
   const visibleTabs = TABS.filter(tabItem => {
+    if (tabItem.id === 'cod') return canReconcileCod;
     if (tabItem.id === 'customers') return canLookupCustomers;
     if (tabItem.id === 'support') return true;
     const module = tabItem.id === 'compatibility' ? 'pcbuilder' : 'orders';
@@ -185,95 +211,35 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
   });
   const orderValue = orders.reduce((total, order) => total + (Number(order.totalAmount) || 0), 0);
   const activeTab = TABS.find(item => item.id === tab) || TABS[0];
-  const reloadCurrentTab = () => loadTab(tab);
-  const handleLogout = () => {
-    if (window.confirm('Bạn có chắc chắn muốn đăng xuất?')) onLogout?.();
-  };
 
   return (
-    <div className="min-h-screen w-full bg-slate-50">
-      <div className="flex min-h-screen w-full flex-col overflow-hidden bg-slate-50">
-        <header className="relative flex shrink-0 items-center justify-between overflow-hidden bg-slate-950 px-4 py-4 text-white shadow-[0_20px_60px_rgba(15,23,42,0.18)] sm:px-6 lg:px-8">
-          <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(135deg,rgba(59,130,246,0.28),transparent_45%,rgba(34,211,238,0.18))]" />
-          <div className="relative flex min-w-0 items-center gap-3">
-            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500 via-cyan-400 to-sky-300 shadow-lg shadow-blue-500/30">
-              <BriefcaseBusiness className="h-5 w-5" />
-            </span>
-            <div className="min-w-0">
-              <p className="text-[10px] font-black uppercase tracking-[0.24em] text-cyan-300">PCSTORE · WORKSPACE</p>
-              <h2 className="truncate text-base font-black text-white sm:text-xl">Trung tâm làm việc</h2>
-              <p className="mt-0.5 truncate text-[11px] text-slate-300">Xin chào, {staffName}. Chọn công việc để bắt đầu.</p>
-            </div>
-          </div>
-          <div className="relative flex items-center gap-2 sm:gap-3">
-            <span className="hidden items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-3 py-1.5 text-[10px] font-bold text-emerald-300 sm:inline-flex">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Đang làm việc
-            </span>
-            <button type="button" onClick={onClose} aria-label="Quay lại cửa hàng" className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2.5 text-[11px] font-bold text-slate-200 transition hover:bg-white/10 hover:text-white">
-              <ArrowLeft className="h-4 w-4" /><span className="hidden sm:inline">Về cửa hàng</span>
-            </button>
-          </div>
-        </header>
-
-        <div className="grid min-h-0 flex-1 md:grid-cols-[240px_minmax(0,1fr)] lg:grid-cols-[260px_minmax(0,1fr)]">
-          <aside className="flex shrink-0 flex-col border-b border-slate-200 bg-white/80 backdrop-blur md:border-b-0 md:border-r md:border-slate-200">
-            <div className="hidden px-4 pb-2 pt-5 text-[10px] font-black uppercase tracking-[0.18em] text-slate-400 md:block">Không gian của bạn</div>
-            <nav aria-label="Điều hướng công việc" className="flex gap-1 overflow-x-auto p-2 md:flex-1 md:flex-col md:overflow-y-auto md:px-3 md:py-3">
-              {visibleTabs.map(tabItem => {
-                const Icon = tabItem.icon;
-                const isActive = tab === tabItem.id;
-                return (
-                  <button
-                    key={tabItem.id}
-                    type="button"
-                    onClick={() => { setTab(tabItem.id); setMsg(''); setOrderSearch(''); }}
-                    aria-current={isActive ? 'page' : undefined}
-                    className={`group flex shrink-0 items-center gap-3 rounded-2xl px-3 py-2.5 text-left text-xs font-bold transition md:w-full ${
-                      isActive
-                        ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-[0_12px_30px_rgba(37,99,235,0.28)]'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
-                  >
-                    <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-white' : 'text-slate-400 group-hover:text-blue-600'}`} />
-                    <span className="whitespace-nowrap">{tabItem.label}</span>
-                    {isActive && <ArrowUpRight className="ml-auto hidden h-3.5 w-3.5 md:block" />}
-                  </button>
-                );
-              })}
-            </nav>
-            {onManageCatalog && (
-              <div className="border-t border-slate-100 p-2 md:p-3">
-                <button type="button" onClick={onManageCatalog} className="flex w-full items-center gap-2 rounded-2xl px-3 py-2.5 text-left text-[11px] font-bold text-slate-600 transition hover:bg-blue-50 hover:text-blue-700">
-                  <FolderTree className="h-4 w-4" /> Sản phẩm & danh mục
-                </button>
-              </div>
-            )}
-            <div className="grid grid-cols-3 gap-1 border-t border-slate-100 p-2 md:grid-cols-1 md:gap-1.5 md:p-3">
-              <button type="button" onClick={() => setProfileSection('info')} className="flex items-center justify-center gap-2 rounded-2xl px-2 py-2.5 text-[10px] font-bold text-slate-600 transition hover:bg-blue-50 hover:text-blue-700 md:justify-start md:px-3 md:text-[11px]">
-                <UserRound className="h-4 w-4 shrink-0" /><span>Thông tin cá nhân</span>
-              </button>
-              <button type="button" onClick={() => setProfileSection('password')} className="flex items-center justify-center gap-2 rounded-2xl px-2 py-2.5 text-[10px] font-bold text-slate-600 transition hover:bg-blue-50 hover:text-blue-700 md:justify-start md:px-3 md:text-[11px]">
-                <KeyRound className="h-4 w-4 shrink-0" /><span>Đổi mật khẩu</span>
-              </button>
-              <button type="button" onClick={handleLogout} className="flex items-center justify-center gap-2 rounded-2xl px-2 py-2.5 text-[10px] font-bold text-red-600 transition hover:bg-red-50 md:justify-start md:px-3 md:text-[11px]">
-                <LogOut className="h-4 w-4 shrink-0" /><span>Đăng xuất</span>
-              </button>
-            </div>
-          </aside>
-
-          <main className="min-h-0 overflow-y-auto bg-transparent p-3 sm:p-5 lg:p-7">
-            <div className="mb-5 flex flex-wrap items-end justify-between gap-3 rounded-3xl border border-slate-200/70 bg-white/80 p-4 shadow-[0_12px_30px_rgba(148,163,184,0.12)] backdrop-blur-sm">
-              <div>
-                <p className="text-[10px] font-black uppercase tracking-[0.18em] text-blue-600">Bảng điều khiển</p>
-                <h1 className="mt-1 text-xl font-black tracking-tight text-slate-900 sm:text-2xl">{activeTab.label}</h1>
-                <p className="mt-1 text-xs text-slate-500">Theo dõi và xử lý công việc tại một nơi.</p>
-              </div>
-              <button type="button" onClick={reloadCurrentTab} disabled={loading} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-600 shadow-sm transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50">
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Làm mới
-              </button>
-            </div>
-
-            {['orders', 'warehouse', 'delivery'].includes(tab) && (
+    <WorkspaceLayout
+      staffName={staffName}
+      currentUser={currentUser}
+      onUserUpdated={onUserUpdated}
+      onLogout={onLogout}
+      onClose={onClose}
+      tabs={visibleTabs}
+      tab={tab}
+      activeLabel={activeTab.label}
+      onTabChange={tabId => { setTab(tabId); setMsg(''); setOrderSearch(''); }}
+      onReload={() => loadTab(tab)}
+      loading={loading}
+      sidebarActions={onManageCatalog && (
+        <button type="button" onClick={onManageCatalog} className="flex w-full items-center gap-2 rounded-2xl px-3 py-2.5 text-left text-[11px] font-bold text-slate-600 transition hover:bg-blue-50 hover:text-blue-700">
+          <FolderTree className="h-4 w-4" /> Sản phẩm & danh mục
+        </button>
+      )}
+      overlays={documentOrder && (
+        <OrderDocumentPreview
+          orderId={documentOrder.orderId}
+          documentType={documentOrder.documentType}
+          staffName={staffName}
+          onClose={() => setDocumentOrder(null)}
+        />
+      )}
+    >
+            {Object.hasOwn(ORDER_QUEUE_STATUS, tab) && (
               <div className="mb-5 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
                 <div className="rounded-3xl border border-blue-100 bg-gradient-to-br from-blue-50 to-white p-4 shadow-[0_10px_24px_rgba(59,130,246,0.08)]">
                   <div className="flex items-center justify-between">
@@ -281,7 +247,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
                     <span className="rounded-xl bg-blue-600 p-2.5 text-white shadow-sm"><Package className="h-4 w-4" /></span>
                   </div>
                   <p className="mt-3 text-3xl font-black tracking-tight text-slate-900">{orders.length}</p>
-                  <p className="mt-1 text-[10px] text-slate-500">{tab === 'orders' ? 'đơn chờ xác nhận' : tab === 'warehouse' ? 'đơn chờ xuất kho' : 'đơn đang giao'}</p>
+                  <p className="mt-1 text-[10px] text-slate-500">{tab === 'orders' ? 'đơn chờ xác nhận' : tab === 'warehouse' ? 'đơn chờ xuất kho' : tab === 'cod' ? 'đơn chờ đối soát' : 'đơn đang giao'}</p>
                 </div>
                 <div className="rounded-3xl border border-emerald-100 bg-gradient-to-br from-emerald-50 to-white p-4 shadow-[0_10px_24px_rgba(16,185,129,0.08)]">
                   <div className="flex items-center justify-between">
@@ -308,7 +274,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
                 <button type="button" onClick={() => setMsg('')} aria-label="Đóng thông báo" className="shrink-0 text-blue-500 hover:text-blue-800"><X className="h-4 w-4" /></button>
               </div>
             )}
-            {['orders', 'warehouse', 'delivery'].includes(tab) && (
+            {Object.hasOwn(ORDER_QUEUE_STATUS, tab) && (
               <label className="mb-4 flex items-center gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-[0_8px_20px_rgba(148,163,184,0.08)] ring-0 transition focus-within:border-blue-300 focus-within:ring-2 focus-within:ring-blue-100">
                 <Search className="h-4 w-4 shrink-0 text-slate-400" />
                 <input value={orderSearch} onChange={event => setOrderSearch(event.target.value)} placeholder="Tìm mã đơn, tên, SĐT hoặc email..." className="w-full bg-transparent text-xs text-slate-800 outline-none placeholder:text-slate-400" />
@@ -319,13 +285,14 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
             <div className="rounded-3xl border border-slate-200 bg-white/90 py-16 text-center shadow-[0_12px_30px_rgba(148,163,184,0.08)]"><Loader2 className="mx-auto h-7 w-7 animate-spin text-blue-600" /><p className="mt-3 text-xs font-semibold text-slate-500">Đang tải dữ liệu...</p></div>
           ) : (
             <>
-              {['orders', 'warehouse', 'delivery'].includes(tab) && (
+              {Object.hasOwn(ORDER_QUEUE_STATUS, tab) && (
                 <div className="space-y-3">
                   {orders.length === 0 ? <div className="rounded-3xl border border-dashed border-slate-300 bg-white/80 px-4 py-14 text-center shadow-[0_12px_28px_rgba(148,163,184,0.06)]">
                     <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400"><Package className="h-5 w-5" /></span>
                     <p className="mt-3 text-sm font-bold text-slate-700">{
                     tab === 'warehouse' ? 'Chưa có phiếu xuất kho chờ xử lý.'
                       : tab === 'delivery' ? 'Không có đơn đang vận chuyển.'
+                        : tab === 'cod' ? 'Không có đơn COD chờ đối soát.'
                         : 'Không có đơn chờ xử lý.'
                   }</p><p className="mt-1 text-xs text-slate-400">Danh sách sẽ tự cập nhật khi có thay đổi.</p></div>
                     : filteredOrders.length === 0 ? <div className="rounded-3xl border border-dashed border-slate-300 bg-white/80 px-4 py-12 text-center text-xs text-slate-500 shadow-[0_12px_28px_rgba(148,163,184,0.06)]">Không tìm thấy đơn hàng phù hợp với “{orderSearch}”.</div>
@@ -492,30 +459,76 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
                             {' · Mã vận đơn: '}
                             {[...(o.statusHistory || [])].reverse().find(entry => entry.status === 'Shipping')?.trackingNumber || '—'}
                           </p>
-                          <input
-                            value={statusDrafts[o.id]?.note || ''}
-                            onChange={event => setDraftValue(o.id, 'note', event.target.value)}
-                            maxLength={500}
-                            placeholder="Ghi chú cập nhật (không bắt buộc)"
-                            className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-blue-400"
-                          />
+                          {canRecordDelivery && (
+                            <label className="mt-3 block text-xs font-bold text-slate-700">
+                              Nguồn xác nhận
+                              <select
+                                value={statusDrafts[o.id]?.deliveryConfirmationSource || ''}
+                                onChange={event => setDraftValue(o.id, 'deliveryConfirmationSource', event.target.value)}
+                                className="mt-1 block w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 sm:max-w-xs"
+                              >
+                                <option value="">Chọn nguồn xác nhận</option>
+                                {Object.entries(deliveryConfirmationLabels).map(([value, label]) => (
+                                  <option key={value} value={value}>{label}</option>
+                                ))}
+                                {import.meta.env.DEV && <option value="Simulation">Mô phỏng giao hàng (xem thử)</option>}
+                              </select>
+                            </label>
+                          )}
+                          {canUpdateOrders && (
+                            <input
+                              value={statusDrafts[o.id]?.note || ''}
+                              onChange={event => setDraftValue(o.id, 'note', event.target.value)}
+                              maxLength={500}
+                              aria-label="Ghi chú cập nhật giao nhận"
+                              placeholder={statusDrafts[o.id]?.deliveryConfirmationSource === 'CustomerConfirmation'
+                                ? 'Thời điểm và kênh người nhận xác nhận (bắt buộc)'
+                                : 'Ghi chú cập nhật (không bắt buộc)'}
+                              className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-blue-400"
+                            />
+                          )}
                           <div className="mt-2 flex flex-wrap gap-2">
-                            <button
-                              onClick={() => handleUpdateOrderStatus(o, 'Completed')}
-                              disabled={updatingOrderId === o.id}
-                              className="rounded-xl bg-emerald-600 px-3 py-2 text-[11px] font-bold text-white transition hover:bg-emerald-700 disabled:opacity-50"
-                            >
-                              Xác nhận giao thành công
-                            </button>
-                            <button
-                              onClick={() => handleUpdateOrderStatus(o, 'DeliveryFailed')}
-                              disabled={updatingOrderId === o.id}
-                              className="rounded-xl bg-rose-600 px-3 py-2 text-[11px] font-bold text-white transition hover:bg-rose-700 disabled:opacity-50"
-                            >
-                              Giao thất bại · Hoàn kho
-                            </button>
+                            {canRecordDelivery && (
+                              <button
+                                onClick={() => handleUpdateOrderStatus(o, 'Completed')}
+                                disabled={updatingOrderId === o.id || !statusDrafts[o.id]?.deliveryConfirmationSource
+                                  || (statusDrafts[o.id]?.deliveryConfirmationSource === 'CustomerConfirmation' && !statusDrafts[o.id]?.note?.trim())}
+                                className="rounded-xl bg-emerald-600 px-3 py-2 text-[11px] font-bold text-white transition hover:bg-emerald-700 disabled:opacity-50"
+                              >
+                                {statusDrafts[o.id]?.deliveryConfirmationSource === 'Simulation' ? 'Chạy mô phỏng' : 'Ghi nhận đã giao'}
+                              </button>
+                            )}
+                            {canUpdateOrders && (
+                              <button
+                                onClick={() => handleUpdateOrderStatus(o, 'DeliveryFailed')}
+                                disabled={updatingOrderId === o.id}
+                                className="rounded-xl bg-rose-600 px-3 py-2 text-[11px] font-bold text-white transition hover:bg-rose-700 disabled:opacity-50"
+                              >
+                                Giao thất bại · Hoàn kho
+                              </button>
+                            )}
                           </div>
                         </div>
+                      )}
+                      {tab === 'cod' && canReconcileCod && (
+                        <form onSubmit={event => handleReconcileCod(event, o)} className="flex flex-wrap items-end gap-3 border-t border-slate-100 bg-slate-50/70 px-4 py-4 sm:px-5">
+                          <label className="text-xs font-bold text-slate-700">
+                            Tiền COD thực nhận (đ)
+                            <input required type="number" min="0" step="0.01" value={statusDrafts[o.id]?.codReceived ?? ''}
+                              onChange={event => setDraftValue(o.id, 'codReceived', event.target.value)}
+                              className="mt-1 block w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-normal" />
+                          </label>
+                          <label className="text-xs font-bold text-slate-700">
+                            Mã đối soát hoặc chứng từ
+                            <input required maxLength={150} value={statusDrafts[o.id]?.codReference || ''}
+                              onChange={event => setDraftValue(o.id, 'codReference', event.target.value)}
+                              className="mt-1 block w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-normal" />
+                          </label>
+                          <button type="submit" disabled={updatingOrderId === o.id || !statusDrafts[o.id]?.codReference?.trim() || !statusDrafts[o.id]?.codReceived}
+                            className="rounded-xl bg-blue-700 px-3 py-2 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50">
+                            Xác nhận đã nhận COD
+                          </button>
+                        </form>
                       )}
                     </div>
                   ))}
@@ -543,26 +556,6 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
               )}
             </>
           )}
-          </main>
-        </div>
-      </div>
-
-      {documentOrder && (
-        <OrderDocumentPreview
-          orderId={documentOrder.orderId}
-          documentType={documentOrder.documentType}
-          staffName={staffName}
-          onClose={() => setDocumentOrder(null)}
-        />
-      )}
-      <ProfileModal
-        key={profileSection || 'closed'}
-        isOpen={profileSection !== null}
-        initialTab={profileSection || 'info'}
-        currentUser={currentUser}
-        onUserUpdated={onUserUpdated}
-        onClose={() => setProfileSection(null)}
-      />
-    </div>
+    </WorkspaceLayout>
   );
 }

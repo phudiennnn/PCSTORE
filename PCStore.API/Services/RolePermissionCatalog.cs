@@ -9,6 +9,8 @@ public static class RolePermissionCatalog
     [
         new("reports", "Báo cáo doanh thu"),
         new("orders", "Đơn hàng"),
+        new("delivery", "Ghi nhận đã giao"),
+        new("cod", "Đối soát COD"),
         new("customers", "Khách hàng"),
         new("catalog", "Sản phẩm và danh mục"),
         new("inventory", "Kho hàng"),
@@ -37,7 +39,7 @@ public static class RolePermissionCatalog
     public static bool IsAllowedByDefault(UserRole role, string module, string action)
     {
         if (role == UserRole.Admin)
-            return true;
+            return module is not ("delivery" or "cod");
 
         if (role == UserRole.Manager)
         {
@@ -47,6 +49,7 @@ public static class RolePermissionCatalog
                 "customers" => action == "view",
                 "pcbuilder" => action is "view" or "create",
                 "orders" => action is "view" or "update" or "approve",
+                "cod" => action == "update",
                 "catalog" or "inventory" or "promotions" => action is "view" or "create" or "update" or "delete",
                 "employees" => action == "view",
                 _ => false,
@@ -58,6 +61,7 @@ public static class RolePermissionCatalog
             return module switch
             {
                 "orders" => action is "view" or "update",
+                "delivery" => action == "update",
                 "pcbuilder" => action is "view" or "create",
                 _ => false,
             };

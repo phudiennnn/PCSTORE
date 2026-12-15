@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: pcstore-web
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: pcstore-db
+          property: connectionString
+      - key: Bootstrap__AdminEmail
+        sync: false
+      - key: Bootstrap__AdminPassword
+        sync: false
+      - key: Gemini__ApiKey
+        sync: false
+
+databases:
+  - name: pcstore-db
+    databaseName: pcstore
+    plan: free
+    region: singapore
+    postgresMajorVersion: "16"
+    ipAllowList: []

@@ -5,6 +5,15 @@
 
 # dotenv files
 .env
+**/.env.*
+!**/.env.example
+PCStore.API/appsettings.Development.json
+**/appsettings.*.local.json
+**/App_Data/
+**/DataProtection-Keys/
+**/*.dump
+**/*.bak
+PCStore.Web/dist/
 
 # User-specific files
 *.rsuser
