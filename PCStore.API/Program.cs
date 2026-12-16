@@ -30,30 +30,37 @@ if (databaseConnectionProvider.IsManaged)
 if (int.TryParse(builder.Configuration["PORT"], out var port) && port is > 0 and <= 65535)
     builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 builder.Services.AddSignalR();
+builder.Services.AddRateLimiter(RequestLimits.Configure);
 builder.Services.AddHttpClient();
 builder.Services.AddHttpClient<GeminiClient>()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddSingleton<PasswordResetQueue>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<PasswordResetQueue>());
 builder.Services.AddSingleton<OrderStatusEmailQueue>();
 builder.Services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<OrderStatusEmailQueue>());
 builder.Services.AddSingleton<DatabaseBackupService>();
 
-// 2. CORS Configuration
-builder.Services.AddCors(options =>
+var origins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
+    ?? (builder.Environment.IsDevelopment() ? ["http://localhost:3000", "http://127.0.0.1:3000"] : []);
+builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 {
-    options.AddPolicy("AllowAll", policy =>
-    {
-        policy.AllowAnyOrigin()
-              .AllowAnyHeader()
-              .AllowAnyMethod();
-    });
-});
+    if (origins.Length > 0) policy.WithOrigins(origins).AllowAnyHeader().AllowAnyMethod();
+}));
 
 var app = builder.Build();
+app.Use(async (http, next) =>
+{
+    http.Response.Headers.XContentTypeOptions = "nosniff";
+    http.Response.Headers["Referrer-Policy"] = "same-origin";
+    http.Response.Headers.XFrameOptions = "DENY";
+    if (http.Request.Path.StartsWithSegments("/api")) http.Response.Headers.CacheControl = "no-store";
+    await next();
+});
 if (app.Environment.WebRootFileProvider.GetFileInfo("index.html").Exists)
     app.UseStaticFiles();
 
-// ĐẶT UseCors NGAY ĐẦU TIÊN SAU KHI BUILD APP
-app.UseCors("AllowAll");
+app.UseCors();
+app.UseRateLimiter();
 app.MapHub<OrderNotificationsHub>("/hubs/orders");
 app.Use(async (httpContext, next) =>
 {
@@ -101,6 +108,38 @@ app.Use(async (httpContext, next) =>
 });
 app.Use(async (httpContext, next) =>
 {
+    try
+    {
+        await next();
+    }
+    catch (OperationCanceledException) when (httpContext.RequestAborted.IsCancellationRequested)
+    {
+        // The client disconnected. Do not report this as an application error.
+    }
+    catch (DbUpdateConcurrencyException) when (!httpContext.Response.HasStarted)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status409Conflict;
+        await httpContext.Response.WriteAsJsonAsync(new { message = "Dữ liệu đã thay đổi. Vui lòng tải lại và thử lại." });
+    }
+    catch (Exception exception)
+    {
+        var route = (httpContext.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText ?? "(unknown)";
+        app.Logger.LogError("Unhandled request failure. Route={Route} Type={ErrorType} TraceId={TraceId}",
+            route, exception.GetType().Name, httpContext.TraceIdentifier);
+        if (httpContext.Response.HasStarted) throw;
+
+        httpContext.Response.Clear();
+        httpContext.Response.StatusCode = StatusCodes.Status500InternalServerError;
+        httpContext.Response.Headers.CacheControl = "no-store";
+        await httpContext.Response.WriteAsJsonAsync(new
+        {
+            message = "Đã xảy ra lỗi máy chủ. Vui lòng thử lại sau.",
+            traceId = httpContext.TraceIdentifier,
+        });
+    }
+});
+app.Use(async (httpContext, next) =>
+{
     if (httpContext.Request.Path.Equals("/healthz", StringComparison.OrdinalIgnoreCase))
     {
         await next();
@@ -115,96 +154,54 @@ app.Use(async (httpContext, next) =>
     {
         await next();
     }
-    catch (Exception exception)
+    catch (Exception exception) when (!httpContext.RequestAborted.IsCancellationRequested)
     {
-        try
-        {
-            using var scope = httpContext.RequestServices.CreateScope();
-            var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-            var dataProtectionProvider = scope.ServiceProvider.GetRequiredService<IDataProtectionProvider>();
-            var actor = await GetActiveAuthenticatedUserAsync(
-                context,
-                httpContext,
-                dataProtectionProvider,
-                CancellationToken.None);
-            context.AuditLogs.Add(new AuditLog
-            {
-                Action = "SYSTEM_ERROR",
-                Module = "SYSTEM",
-                PerformedBy = actor?.Email ?? "Anonymous",
-                PerformedByRole = actor?.Role.ToString(),
-                IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
-                UserAgent = GetRequestUserAgent(httpContext),
-                Status = "Failed",
-                Details = System.Text.Json.JsonSerializer.Serialize(new
-                {
-                    path = httpContext.Request.Path.Value,
-                    errorType = exception.GetType().Name,
-                    message = exception.Message,
-                }),
-                Timestamp = DateTime.UtcNow,
-            });
-            await context.SaveChangesAsync(CancellationToken.None);
-        }
-        catch (Exception auditException)
-        {
-            httpContext.RequestServices.GetRequiredService<ILogger<Program>>()
-                .LogError(auditException, "Could not persist an audit record for an unhandled API error.");
-        }
-
+        // On a connectivity failure there is no value in making another request to the same database.
+        if (exception is not NpgsqlException { IsTransient: true }
+            && exception.InnerException is not NpgsqlException { IsTransient: true })
+            await RecordServerFailureAsync(httpContext, exception.GetType().Name);
         throw;
     }
 
-    if (httpContext.Response.StatusCode >= StatusCodes.Status500InternalServerError
-        && !requestContext.ChangeTracker.Entries<AuditLog>()
-            .Any(entry => !initialAuditEntries.Contains(entry.Entity)))
+    try
     {
-        var errorDataProtection = httpContext.RequestServices.GetRequiredService<IDataProtectionProvider>();
-        var errorActor = await GetActiveAuthenticatedUserAsync(
-            requestContext,
-            httpContext,
-            errorDataProtection,
-            httpContext.RequestAborted);
-        requestContext.AuditLogs.Add(new AuditLog
+        var auditEntries = requestContext.ChangeTracker.Entries<AuditLog>()
+            .Where(entry => !initialAuditEntries.Contains(entry.Entity)
+                && entry.State is EntityState.Added or EntityState.Unchanged)
+            .ToList();
+        if (auditEntries.Count == 0)
         {
-            Action = "SYSTEM_ERROR",
-            Module = "SYSTEM",
-            PerformedBy = errorActor?.Email ?? "Anonymous",
-            PerformedByRole = errorActor?.Role.ToString(),
-            IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
-            UserAgent = GetRequestUserAgent(httpContext),
-            Status = "Failed",
-            Details = System.Text.Json.JsonSerializer.Serialize(new
-            {
-                path = httpContext.Request.Path.Value,
-                statusCode = httpContext.Response.StatusCode,
-            }),
-            Timestamp = DateTime.UtcNow,
-        });
+            if (httpContext.Response.StatusCode >= StatusCodes.Status500InternalServerError)
+                await RecordServerFailureAsync(httpContext, errorType: null);
+            return;
+        }
+
+        // Persist only audit rows here: never retry pending domain changes after returning a response.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(httpContext.RequestAborted);
+        deadline.CancelAfter(TimeSpan.FromSeconds(2));
+        await using var scope = httpContext.RequestServices.CreateAsyncScope();
+        var auditContext = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var dataProtection = scope.ServiceProvider.GetRequiredService<IDataProtectionProvider>();
+        var actor = auditEntries.Any(entry => entry.Entity.PerformedByRole is null)
+            ? await AccountSessions.AuthenticateAsync(auditContext, httpContext, dataProtection, deadline.Token)
+            : null;
+        foreach (var entry in auditEntries)
+        {
+            var row = entry.Entity;
+            if (entry.State == EntityState.Added) auditContext.AuditLogs.Add(row);
+            else auditContext.AuditLogs.Attach(row);
+            row.UserAgent ??= GetRequestUserAgent(httpContext);
+            row.PerformedByRole ??= actor?.Role.ToString();
+            if (httpContext.Response.StatusCode >= StatusCodes.Status400BadRequest)
+                row.Status = "Failed";
+        }
+        await auditContext.SaveChangesAsync(deadline.Token);
     }
-
-    var auditEntries = requestContext.ChangeTracker.Entries<AuditLog>()
-        .Where(entry => !initialAuditEntries.Contains(entry.Entity)
-            && entry.State is EntityState.Added or EntityState.Unchanged)
-        .ToList();
-    if (auditEntries.Count == 0) return;
-
-    var dataProtection = httpContext.RequestServices.GetRequiredService<IDataProtectionProvider>();
-    var currentActor = await GetActiveAuthenticatedUserAsync(
-        requestContext,
-        httpContext,
-        dataProtection,
-        httpContext.RequestAborted);
-    foreach (var entry in auditEntries)
+    catch (Exception exception) when (!httpContext.RequestAborted.IsCancellationRequested)
     {
-        entry.Entity.UserAgent ??= GetRequestUserAgent(httpContext);
-        entry.Entity.PerformedByRole ??= currentActor?.Role.ToString();
-        entry.Entity.Status = httpContext.Response.StatusCode >= StatusCodes.Status400BadRequest
-            ? "Failed"
-            : entry.Entity.Status;
+        app.Logger.LogWarning("Could not finalize audit details. Type={ErrorType} TraceId={TraceId}",
+            exception.GetType().Name, httpContext.TraceIdentifier);
     }
-
-    await requestContext.SaveChangesAsync(httpContext.RequestAborted);
 });
 app.Use(async (httpContext, next) =>
 {
@@ -219,7 +216,7 @@ app.Use(async (httpContext, next) =>
 
     var context = httpContext.RequestServices.GetRequiredService<AppDbContext>();
     var dataProtectionProvider = httpContext.RequestServices.GetRequiredService<IDataProtectionProvider>();
-    var user = await GetActiveAuthenticatedUserAsync(
+    var user = await AccountSessions.AuthenticateAsync(
         context,
         httpContext,
         dataProtectionProvider,
@@ -290,7 +287,13 @@ using (var scope = app.Services.CreateScope())
     var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     try
     {
+        // Managed databases already exist. Keep EnsureCreated, schema patches and seeds serialized
+        // across replicas of this release, without changing developer-mode database creation.
+        await using var initializationLock = databaseConnectionProvider.IsManaged
+            ? await HostedSchemaInitialization.LockAsync(databaseConnectionProvider.ConnectionString)
+            : null;
         await context.Database.EnsureCreatedAsync();
+        await context.Database.ExecuteSqlRawAsync(AccountSessions.Schema);
         if (databaseConnectionProvider.IsManaged)
             await context.Database.ExecuteSqlRawAsync(HostedDataProtectionContext.CreateTableSql);
         await CustomerCartMigration.ApplyAsync(context);
@@ -439,17 +442,32 @@ app.MapPost("/api/auth/register", async (
         if (string.IsNullOrWhiteSpace(dto.Email) || string.IsNullOrWhiteSpace(dto.Password))
             return Results.BadRequest(new { message = "Email và mật khẩu không được để trống." });
 
-        string emailClean = dto.Email.Trim().ToLower();
+        if (!AccountValidation.ValidEmail(dto.Email))
+            return Results.BadRequest(new { message = "Email không hợp lệ hoặc dài quá 150 ký tự." });
+        if (!AccountValidation.ValidPassword(dto.Password))
+            return Results.BadRequest(new { message = AccountValidation.PasswordError });
+        if (AccountValidation.ProfileError(dto.FullName, dto.Address) is { } error)
+            return Results.BadRequest(new { message = error });
+
+        var emailClean = dto.Email.Trim().ToLowerInvariant();
+        if (IsProtectedAdminEmail(emailClean))
+            return Results.BadRequest(new { message = "Email này không dùng để đăng ký khách hàng." });
         var existingUser = await context.Users.AnyAsync(u => u.Email.ToLower() == emailClean, cancellationToken);
         if (existingUser)
             return Results.Conflict(new { message = "Email này đã được đăng ký tài khoản." });
+
+        var phoneNumber = string.IsNullOrWhiteSpace(dto.PhoneNumber) ? null : dto.PhoneNumber.Trim();
+        if (phoneNumber?.Length > 20)
+            return Results.BadRequest(new { message = "Số điện thoại không được dài quá 20 ký tự." });
+        if (phoneNumber is not null && await context.Users.AnyAsync(u => u.PhoneNumber == phoneNumber, cancellationToken))
+            return Results.Conflict(new { message = "Số điện thoại đã được sử dụng bởi tài khoản khác." });
 
         var user = new User
         {
             FullName = dto.FullName?.Trim() ?? string.Empty,
             Email = emailClean,
             PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.Password),
-            PhoneNumber = dto.PhoneNumber?.Trim(),
+            PhoneNumber = phoneNumber,
             Address = dto.Address?.Trim(),
             IsActive = true,
             Role = UserRole.Customer,
@@ -458,10 +476,7 @@ app.MapPost("/api/auth/register", async (
 
         context.Users.Add(user);
         await context.SaveChangesAsync(cancellationToken);
-        var accessTokenExpiresAt = DateTimeOffset.UtcNow.AddHours(4);
-        var accessToken = dataProtectionProvider
-            .CreateProtector("PCSTORE.API.AccessToken.v1")
-            .Protect($"{user.Id}|{accessTokenExpiresAt.ToUnixTimeSeconds()}");
+        var (accessToken, accessTokenExpiresAt) = AccountSessions.Issue(user, dataProtectionProvider);
 
         return Results.Created($"/api/users/{user.Id}", new
         {
@@ -479,9 +494,17 @@ app.MapPost("/api/auth/register", async (
             }
         });
     }
-    catch (Exception ex)
+    catch (DbUpdateException ex) when (ex.InnerException is PostgresException
+        { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "IX_Users_PhoneNumber" or "IX_Users_Email" } conflict)
     {
-        return Results.Problem(detail: ex.InnerException?.Message ?? ex.Message, statusCode: 500);
+        // A competing signup may finish after the checks. The audit middleware saves this context again.
+        foreach (var entry in ex.Entries) entry.State = EntityState.Detached;
+        return Results.Conflict(new
+        {
+            message = conflict.ConstraintName == "IX_Users_PhoneNumber"
+                ? "Số điện thoại đã được sử dụng bởi tài khoản khác."
+                : "Email này đã được đăng ký tài khoản."
+        });
     }
 });
 
@@ -492,62 +515,46 @@ app.MapPost("/api/auth/login", async (
     LoginDto dto,
     CancellationToken cancellationToken) =>
 {
-    try
+    if (dto.Email?.Trim().Length > 150 || dto.Password?.Length > 1024)
+        return Results.BadRequest(new { message = "Thông tin đăng nhập không hợp lệ." });
+    if (string.IsNullOrWhiteSpace(dto.Email) || string.IsNullOrWhiteSpace(dto.Password))
     {
-        if (string.IsNullOrWhiteSpace(dto.Email) || string.IsNullOrWhiteSpace(dto.Password))
+        context.AuditLogs.Add(new AuditLog
         {
-            context.AuditLogs.Add(new AuditLog
-            {
-                Action = "LOGIN",
-                Module = "AUTH",
-                PerformedBy = string.IsNullOrWhiteSpace(dto.Email) ? null : dto.Email.Trim().ToLowerInvariant(),
-                IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
-                UserAgent = GetRequestUserAgent(httpContext),
-                Status = "Failed",
-                Details = "Email hoặc mật khẩu không được cung cấp.",
-                Timestamp = DateTime.UtcNow,
-            });
-            await context.SaveChangesAsync(cancellationToken);
-            return Results.BadRequest(new { message = "Email và mật khẩu không được để trống." });
-        }
+            Action = "LOGIN",
+            Module = "AUTH",
+            PerformedBy = string.IsNullOrWhiteSpace(dto.Email) ? null : dto.Email.Trim().ToLowerInvariant(),
+            IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
+            UserAgent = GetRequestUserAgent(httpContext),
+            Status = "Failed",
+            Details = "Email hoặc mật khẩu không được cung cấp.",
+            Timestamp = DateTime.UtcNow,
+        });
+        await context.SaveChangesAsync(cancellationToken);
+        return Results.BadRequest(new { message = "Email và mật khẩu không được để trống." });
+    }
 
-        string emailClean = dto.Email.Trim().ToLower();
-        var user = await context.Users.FirstOrDefaultAsync(u => u.Email.ToLower() == emailClean, cancellationToken);
-        if (user == null || !BCrypt.Net.BCrypt.Verify(dto.Password, user.PasswordHash))
+    var emailClean = dto.Email.Trim().ToLowerInvariant();
+    var user = await context.Users.FirstOrDefaultAsync(u => u.Email.ToLower() == emailClean, cancellationToken);
+    if (user == null || !BCrypt.Net.BCrypt.Verify(dto.Password, user.PasswordHash))
+    {
+        context.AuditLogs.Add(new AuditLog
         {
-            context.AuditLogs.Add(new AuditLog
-            {
-                Action = "LOGIN",
-                Module = "AUTH",
-                PerformedBy = emailClean,
-                IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
-                UserAgent = GetRequestUserAgent(httpContext),
-                Status = "Failed",
-                Details = "Thông tin đăng nhập không chính xác.",
-                Timestamp = DateTime.UtcNow,
-            });
-            await context.SaveChangesAsync(cancellationToken);
-            return Results.BadRequest(new { message = "Email hoặc mật khẩu không chính xác." });
-        }
+            Action = "LOGIN",
+            Module = "AUTH",
+            PerformedBy = emailClean,
+            IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
+            UserAgent = GetRequestUserAgent(httpContext),
+            Status = "Failed",
+            Details = "Thông tin đăng nhập không chính xác.",
+            Timestamp = DateTime.UtcNow,
+        });
+        await context.SaveChangesAsync(cancellationToken);
+        return Results.BadRequest(new { message = "Email hoặc mật khẩu không chính xác." });
+    }
 
-        if (!user.IsActive)
-        {
-            context.AuditLogs.Add(new AuditLog
-            {
-                Action = "LOGIN",
-                Module = "AUTH",
-                PerformedBy = user.Email,
-                PerformedByRole = user.Role.ToString(),
-                IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
-                UserAgent = GetRequestUserAgent(httpContext),
-                Status = "Failed",
-                Details = "Tài khoản đang bị khóa.",
-                Timestamp = DateTime.UtcNow,
-            });
-            await context.SaveChangesAsync(cancellationToken);
-            return Results.BadRequest(new { message = "Tài khoản hiện đang bị khóa." });
-        }
-
+    if (!user.IsActive)
+    {
         context.AuditLogs.Add(new AuditLog
         {
             Action = "LOGIN",
@@ -556,96 +563,75 @@ app.MapPost("/api/auth/login", async (
             PerformedByRole = user.Role.ToString(),
             IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
             UserAgent = GetRequestUserAgent(httpContext),
-            Status = "Success",
-            Details = "Đăng nhập thành công.",
-            Timestamp = DateTime.UtcNow,
-        });
-
-        var expiresAt = DateTimeOffset.UtcNow.AddHours(4);
-        var accessToken = dataProtectionProvider
-            .CreateProtector("PCSTORE.API.AccessToken.v1")
-            .Protect($"{user.Id}|{expiresAt.ToUnixTimeSeconds()}");
-
-        return Results.Ok(new
-        {
-            message = "Đăng nhập thành công!",
-            accessToken,
-            accessTokenExpiresAt = expiresAt,
-            user = new
-            {
-                id = user.Id,
-                fullName = user.FullName,
-                email = user.Email,
-                phoneNumber = user.PhoneNumber,
-                address = user.Address,
-                role = user.Role.ToString()
-            }
-        });
-    }
-    catch (Exception ex)
-    {
-        context.AuditLogs.Add(new AuditLog
-        {
-            Action = "LOGIN",
-            Module = "AUTH",
-            PerformedBy = dto.Email?.Trim().ToLowerInvariant(),
-            IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
-            UserAgent = GetRequestUserAgent(httpContext),
             Status = "Failed",
-            Details = System.Text.Json.JsonSerializer.Serialize(new { errorType = ex.GetType().Name, message = ex.Message }),
+            Details = "Tài khoản đang bị khóa.",
             Timestamp = DateTime.UtcNow,
         });
-        await context.SaveChangesAsync(CancellationToken.None);
-        return Results.Problem(detail: ex.InnerException?.Message ?? ex.Message, statusCode: 500);
+        await context.SaveChangesAsync(cancellationToken);
+        return Results.BadRequest(new { message = "Tài khoản hiện đang bị khóa." });
     }
-});
 
-app.MapPost("/api/auth/password-reset/request", async (
-    AppDbContext context,
-    IWebHostEnvironment environment,
-    ForgotPasswordDto dto) =>
-{
-    if (!environment.IsDevelopment())
-        return Results.Problem(
-            detail: "Chức năng gửi email đặt lại mật khẩu chưa được cấu hình.",
-            statusCode: StatusCodes.Status503ServiceUnavailable);
+    context.AuditLogs.Add(new AuditLog
+    {
+        Action = "LOGIN",
+        Module = "AUTH",
+        PerformedBy = user.Email,
+        PerformedByRole = user.Role.ToString(),
+        IpAddress = httpContext.Connection.RemoteIpAddress?.ToString(),
+        UserAgent = GetRequestUserAgent(httpContext),
+        Status = "Success",
+        Details = "Đăng nhập thành công.",
+        Timestamp = DateTime.UtcNow,
+    });
 
-    if (string.IsNullOrWhiteSpace(dto.Email))
-        return Results.BadRequest(new { message = "Vui lòng nhập email." });
-
-    const string genericMessage = "Nếu email tồn tại, hướng dẫn đặt lại mật khẩu sẽ được gửi.";
-    var email = dto.Email.Trim().ToLowerInvariant();
-    var user = await context.Users.FirstOrDefaultAsync(account => account.Email.ToLower() == email && account.IsActive);
-    if (user == null)
-        return Results.Ok(new { message = genericMessage });
-
-    var now = DateTime.UtcNow;
-    if (user.PasswordResetRequestedAt.HasValue && user.PasswordResetRequestedAt.Value > now.AddMinutes(-1))
-        return Results.Ok(new { message = genericMessage });
-
-    var resetToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
-        .TrimEnd('=')
-        .Replace('+', '-')
-        .Replace('/', '_');
-    user.PasswordResetTokenHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(resetToken)));
-    user.PasswordResetExpiresAt = now.AddMinutes(15);
-    user.PasswordResetRequestedAt = now;
-    await context.SaveChangesAsync();
+    var (accessToken, expiresAt) = AccountSessions.Issue(user, dataProtectionProvider);
 
     return Results.Ok(new
     {
-        message = genericMessage,
-        developmentResetToken = environment.IsDevelopment() ? resetToken : null,
-        expiresInMinutes = environment.IsDevelopment() ? 15 : (int?)null
+        message = "Đăng nhập thành công!",
+        accessToken,
+        accessTokenExpiresAt = expiresAt,
+        user = new
+        {
+            id = user.Id,
+            fullName = user.FullName,
+            email = user.Email,
+            phoneNumber = user.PhoneNumber,
+            address = user.Address,
+            role = user.Role.ToString()
+        }
     });
+});
+
+app.MapPost("/api/auth/password-reset/request", async Task<IResult> (
+    AppDbContext context, IWebHostEnvironment environment, PasswordResetQueue queue,
+    ForgotPasswordDto dto, CancellationToken cancellationToken) =>
+{
+    if (string.IsNullOrWhiteSpace(dto.Email) || !AccountValidation.ValidEmail(dto.Email))
+        return Results.BadRequest(new { message = "Vui lòng nhập email hợp lệ." });
+
+    var email = dto.Email.Trim().ToLowerInvariant();
+    const string message = "Nếu email tồn tại, bạn sẽ nhận được mã đặt lại có hiệu lực trong 15 phút.";
+    if (environment.IsDevelopment())
+    {
+        var token = await PasswordResetQueue.IssueAsync(context, email, cancellationToken);
+        return Results.Ok(new { message, developmentResetToken = token, expiresInMinutes = 15 });
+    }
+    if (!queue.IsConfigured)
+        return Results.Problem(detail: "Chức năng gửi email đặt lại mật khẩu chưa được cấu hình.",
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    if (!queue.TryQueue(email))
+        return Results.Problem(detail: "Hệ thống gửi email đang bận. Vui lòng thử lại sau.",
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    return Results.Ok(new { message });
 });
 
 app.MapPost("/api/auth/password-reset/confirm", async (AppDbContext context, ResetPasswordDto dto) =>
 {
     if (string.IsNullOrWhiteSpace(dto.Email) || string.IsNullOrWhiteSpace(dto.ResetToken))
         return Results.BadRequest(new { message = "Vui lòng nhập email và mã đặt lại." });
-    if (string.IsNullOrWhiteSpace(dto.NewPassword) || dto.NewPassword.Length < 8)
-        return Results.BadRequest(new { message = "Mật khẩu mới phải có ít nhất 8 ký tự." });
+    if (!AccountValidation.ValidPassword(dto.NewPassword))
+        return Results.BadRequest(new { message = AccountValidation.PasswordError });
 
     var email = dto.Email.Trim().ToLowerInvariant();
     var user = await context.Users.FirstOrDefaultAsync(account => account.Email.ToLower() == email && account.IsActive);
@@ -654,11 +640,14 @@ app.MapPost("/api/auth/password-reset/confirm", async (AppDbContext context, Res
         || user.PasswordResetExpiresAt.Value <= DateTime.UtcNow)
         return Results.BadRequest(new { message = "Mã đặt lại không hợp lệ hoặc đã hết hạn." });
 
+    if (dto.ResetToken.Trim().Length != 43)
+        return Results.BadRequest(new { message = "Mã đặt lại không hợp lệ hoặc đã hết hạn." });
     var providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(dto.ResetToken.Trim()));
     var storedHash = Convert.FromHexString(user.PasswordResetTokenHash);
     if (!CryptographicOperations.FixedTimeEquals(providedHash, storedHash))
         return Results.BadRequest(new { message = "Mã đặt lại không hợp lệ hoặc đã hết hạn." });
 
+    user.SessionVersion = Guid.NewGuid();
     user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword);
     user.UpdatedAt = DateTime.UtcNow;
     user.PasswordResetTokenHash = null;
@@ -669,7 +658,7 @@ app.MapPost("/api/auth/password-reset/confirm", async (AppDbContext context, Res
     return Results.Ok(new { message = "Đặt lại mật khẩu thành công. Bạn có thể đăng nhập bằng mật khẩu mới." });
 });
 
-app.MapPost("/api/auth/logout", () => Results.Ok(new { message = "Đăng xuất thành công!" }));
+app.MapPost("/api/auth/logout", AccountSessions.LogoutAsync);
 
 app.MapGet("/api/auth/permissions", async Task<IResult> (
     AppDbContext context,
@@ -677,7 +666,7 @@ app.MapGet("/api/auth/permissions", async Task<IResult> (
     IDataProtectionProvider dataProtectionProvider,
     CancellationToken cancellationToken) =>
 {
-    var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var user = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (user is null) return Results.Unauthorized();
 
     var granted = user.Role == UserRole.Admin
@@ -705,7 +694,7 @@ app.MapGet("/api/users/profile/{id:int}", async (AppDbContext context, HttpConte
     IDataProtectionProvider dataProtectionProvider, int id, CancellationToken cancellationToken) =>
 {
     httpContext.Response.Headers.CacheControl = "no-store";
-    var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var user = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (user is null) return Results.Unauthorized();
     if (user.Id != id) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -728,53 +717,54 @@ app.MapPut("/api/users/profile/{id:int}", async (AppDbContext context, HttpConte
     IDataProtectionProvider dataProtectionProvider, int id, UpdateProfileInfoDto dto, CancellationToken cancellationToken) =>
 {
     httpContext.Response.Headers.CacheControl = "no-store";
-    var actor = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var actor = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (actor is null) return Results.Unauthorized();
     if (actor.Id != id) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
+    var user = await context.Users.FirstOrDefaultAsync(u => u.Id == id);
+    if (user == null)
+        return Results.NotFound(new { message = "Không tìm thấy tài khoản người dùng." });
+
+    if (AccountValidation.ProfileError(dto.FullName, dto.Address) is { } error)
+        return Results.BadRequest(new { message = error });
+    var phoneNumber = dto.PhoneNumber?.Trim();
+    if (phoneNumber?.Length > 20)
+        return Results.BadRequest(new { message = "Số điện thoại không được dài quá 20 ký tự." });
+    if (!string.IsNullOrWhiteSpace(phoneNumber)
+        && await context.Users.AnyAsync(other => other.Id != id && other.PhoneNumber == phoneNumber))
+        return Results.Conflict(new { message = "Số điện thoại đã được sử dụng bởi tài khoản khác." });
+
+    user.FullName = dto.FullName.Trim();
+    user.PhoneNumber = string.IsNullOrWhiteSpace(phoneNumber) ? null : phoneNumber;
+    user.Address = string.IsNullOrWhiteSpace(dto.Address) ? null : dto.Address.Trim();
+    user.UpdatedAt = DateTime.UtcNow;
+
     try
     {
-        var user = await context.Users.FirstOrDefaultAsync(u => u.Id == id);
-        if (user == null)
-            return Results.NotFound(new { message = "Không tìm thấy tài khoản người dùng." });
-
-        if (string.IsNullOrWhiteSpace(dto.FullName))
-            return Results.BadRequest(new { message = "Họ và tên không được để trống." });
-        var phoneNumber = dto.PhoneNumber?.Trim();
-        if (phoneNumber?.Length > 20)
-            return Results.BadRequest(new { message = "Số điện thoại không được dài quá 20 ký tự." });
-        if (!string.IsNullOrWhiteSpace(phoneNumber)
-            && await context.Users.AnyAsync(other => other.Id != id && other.PhoneNumber == phoneNumber))
-            return Results.Conflict(new { message = "Số điện thoại đã được sử dụng bởi tài khoản khác." });
-
-        user.FullName = dto.FullName.Trim();
-        user.PhoneNumber = string.IsNullOrWhiteSpace(phoneNumber) ? null : phoneNumber;
-        user.Address = string.IsNullOrWhiteSpace(dto.Address) ? null : dto.Address.Trim();
-        user.UpdatedAt = DateTime.UtcNow;
-
-        await context.SaveChangesAsync();
-
-        return Results.Ok(new
-        {
-            message = "Cập nhật thông tin cá nhân thành công!",
-            user = new
-            {
-                id = user.Id,
-                fullName = user.FullName,
-                email = user.Email,
-                phoneNumber = user.PhoneNumber,
-                address = user.Address,
-                role = user.Role.ToString(),
-                status = user.IsActive ? "ACTIVE" : "INACTIVE",
-                createdAt = user.CreatedAt,
-                updatedAt = user.UpdatedAt
-            }
-        });
+        await context.SaveChangesAsync(cancellationToken);
     }
-    catch (Exception ex)
+    catch (DbUpdateException ex) when (ex.InnerException is PostgresException
+        { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "IX_Users_PhoneNumber" })
     {
-        return Results.Problem(detail: ex.InnerException?.Message ?? ex.Message, statusCode: 500);
+        return Results.Conflict(new { message = "Số điện thoại đã được sử dụng bởi tài khoản khác." });
     }
+
+    return Results.Ok(new
+    {
+        message = "Cập nhật thông tin cá nhân thành công!",
+        user = new
+        {
+            id = user.Id,
+            fullName = user.FullName,
+            email = user.Email,
+            phoneNumber = user.PhoneNumber,
+            address = user.Address,
+            role = user.Role.ToString(),
+            status = user.IsActive ? "ACTIVE" : "INACTIVE",
+            createdAt = user.CreatedAt,
+            updatedAt = user.UpdatedAt
+        }
+    });
 });
 // ==========================================================
 // UC: SO SÁNH LINH KIỆN ĐA CHIỀU (SIDE-BY-SIDE COMPARISON)
@@ -839,35 +829,34 @@ app.MapGet("/api/products/compare", async (AppDbContext context, string ids) =>
 app.MapPost("/api/users/change-password/{id:int}", async (AppDbContext context, HttpContext httpContext,
     IDataProtectionProvider dataProtectionProvider, int id, ChangePasswordDto dto, CancellationToken cancellationToken) =>
 {
-    var actor = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var actor = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (actor is null) return Results.Unauthorized();
     if (actor.Id != id) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
-    try
-    {
-        if (string.IsNullOrWhiteSpace(dto.CurrentPassword) || string.IsNullOrWhiteSpace(dto.NewPassword))
-            return Results.BadRequest(new { message = "Vui lòng nhập đầy đủ mật khẩu cũ và mới." });
+    if (string.IsNullOrWhiteSpace(dto.CurrentPassword) || string.IsNullOrWhiteSpace(dto.NewPassword))
+        return Results.BadRequest(new { message = "Vui lòng nhập đầy đủ mật khẩu cũ và mới." });
 
-        if (dto.NewPassword.Length < 6)
-            return Results.BadRequest(new { message = "Mật khẩu mới phải có ít nhất 6 ký tự." });
+    if (!AccountValidation.ValidPassword(dto.NewPassword))
+        return Results.BadRequest(new { message = AccountValidation.PasswordError });
 
-        var user = await context.Users.FirstOrDefaultAsync(u => u.Id == id);
-        if (user == null)
-            return Results.NotFound(new { message = "Không tìm thấy người dùng." });
+    var user = await context.Users.FirstOrDefaultAsync(u => u.Id == id);
+    if (user == null)
+        return Results.NotFound(new { message = "Không tìm thấy người dùng." });
 
-        if (!BCrypt.Net.BCrypt.Verify(dto.CurrentPassword, user.PasswordHash))
-            return Results.BadRequest(new { message = "Mật khẩu hiện tại không chính xác." });
+    if (user.SessionVersion != actor.SessionVersion) return Results.Unauthorized();
+    if (!BCrypt.Net.BCrypt.Verify(dto.CurrentPassword, user.PasswordHash))
+        return Results.BadRequest(new { message = "Mật khẩu hiện tại không chính xác." });
 
-        user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword);
-        user.UpdatedAt = DateTime.UtcNow;
-        await context.SaveChangesAsync();
+    user.SessionVersion = Guid.NewGuid();
+    user.PasswordResetTokenHash = null;
+    user.PasswordResetRequestedAt = null;
+    user.PasswordResetExpiresAt = null;
+    user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword);
+    user.UpdatedAt = DateTime.UtcNow;
+    await context.SaveChangesAsync();
 
-        return Results.Ok(new { message = "Đổi mật khẩu thành công!" });
-    }
-    catch (Exception ex)
-    {
-        return Results.Problem(detail: ex.InnerException?.Message ?? ex.Message, statusCode: 500);
-    }
+    var (accessToken, accessTokenExpiresAt) = AccountSessions.Issue(user, dataProtectionProvider);
+    return Results.Ok(new { message = "Đổi mật khẩu thành công!", accessToken, accessTokenExpiresAt });
 });
 
 // ==========================================================
@@ -1085,7 +1074,7 @@ app.MapPost("/api/products/{id:int}/reviews", async (
     CreateReviewDto dto,
     CancellationToken cancellationToken) =>
 {
-    var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var user = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (user is null) return Results.Unauthorized();
     if (user.Role != UserRole.Customer || user.Id != dto.UserId) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -1149,7 +1138,7 @@ app.MapGet("/api/cart", async Task<IResult> (
     AppDbContext context, HttpContext httpContext, IDataProtectionProvider dataProtectionProvider, CancellationToken cancellationToken) =>
 {
     httpContext.Response.Headers.CacheControl = "no-store";
-    var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var user = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (user is null) return Results.Unauthorized();
     if (user.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
     return Results.Ok(new { userId = user.Id, items = await ReadCartAsync(context, user.Id, cancellationToken) });
@@ -1176,24 +1165,27 @@ app.MapPost("/api/orders", async (
     CancellationToken cancellationToken) =>
 {
     httpContext.Response.Headers.CacheControl = "no-store";
-    var customer = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var customer = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (customer is null && httpContext.Request.Headers.ContainsKey("Authorization")) return Results.Unauthorized();
     if (customer is not null && customer.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
     if (dto.Items is null || dto.Items.Count == 0)
         return Results.BadRequest(new { message = "Giỏ hàng trống." });
+    if (dto.Items.Count > OrderWorkflow.MaxCheckoutLines)
+        return Results.BadRequest(new { message = $"Mỗi đơn hàng hỗ trợ tối đa {OrderWorkflow.MaxCheckoutLines} sản phẩm khác nhau." });
     if (dto.Items.Any(item => item is null || item.ProductId <= 0 || item.Quantity <= 0)
         || dto.Items.Select(item => item.ProductId).Distinct().Count() != dto.Items.Count)
         return Results.BadRequest(new { message = "Danh sách sản phẩm hoặc số lượng không hợp lệ." });
-    if (string.IsNullOrWhiteSpace(dto.ReceiverName)
-        || string.IsNullOrWhiteSpace(dto.ReceiverPhone)
-        || string.IsNullOrWhiteSpace(dto.ShippingAddress)
-        || !MailAddress.TryCreate(dto.Email, out _))
+    if (!OrderWorkflow.IsValidReceiverDetails(dto.ReceiverName, dto.ReceiverPhone, dto.Email, dto.ShippingAddress))
         return Results.BadRequest(new { message = "Vui lòng nhập đầy đủ họ tên, số điện thoại, email và địa chỉ giao hàng hợp lệ." });
     if (!string.Equals(dto.PaymentMethod, "COD", StringComparison.OrdinalIgnoreCase))
         return Results.BadRequest(new { message = "Hiện tại chỉ hỗ trợ thanh toán khi nhận hàng (COD)." });
 
-    var productIds = dto.Items.Select(i => i.ProductId).ToList();
+    var voucherCode = dto.VoucherCode?.Trim().ToUpperInvariant();
+    if (voucherCode?.Length > 50)
+        return Results.BadRequest(new { message = "Mã voucher không được vượt quá 50 ký tự." });
+
+    var productIds = dto.Items.Select(item => item.ProductId).ToArray();
     await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
     var purchasedCartItems = new Dictionary<int, CartItem>();
     if (customer is not null)
@@ -1224,20 +1216,11 @@ app.MapPost("/api/orders", async (
             return Results.BadRequest(new { message = $"Sản phẩm ID {item.ProductId} không tồn tại hoặc đã ngừng kinh doanh." });
         }
 
-        var availableQuantity = await context.Products
-            .Where(current => current.Id == item.ProductId && current.IsActive)
-            .Select(current => (int?)current.StockQuantity)
-            .FirstOrDefaultAsync(cancellationToken);
-        if (availableQuantity is null || availableQuantity < item.Quantity)
-        {
-            await transaction.RollbackAsync(cancellationToken);
+        if (product.StockQuantity < item.Quantity)
             return Results.BadRequest(new
             {
-                message = availableQuantity is null
-                    ? $"Sản phẩm '{product.Name}' không còn kinh doanh."
-                    : $"Sản phẩm '{product.Name}' hiện chỉ còn {availableQuantity} sản phẩm; vui lòng cập nhật giỏ hàng."
+                message = $"Sản phẩm '{product.Name}' hiện chỉ còn {product.StockQuantity} sản phẩm; vui lòng cập nhật giỏ hàng."
             });
-        }
 
         var unitPrice = GetEffectiveProductPrice(product, pricingTime);
         total += unitPrice * item.Quantity;
@@ -1250,11 +1233,13 @@ app.MapPost("/api/orders", async (
     }
 
     var subtotal = total;
+    if (subtotal < 0 || subtotal > OrderWorkflow.MaxOrderAmount)
+        return Results.BadRequest(new { message = "Tổng giá trị đơn hàng không nằm trong giới hạn cho phép." });
+
     var discountAmount = 0m;
     Voucher? appliedVoucher = null;
-    if (!string.IsNullOrWhiteSpace(dto.VoucherCode))
+    if (!string.IsNullOrEmpty(voucherCode))
     {
-        var voucherCode = dto.VoucherCode.Trim().ToUpperInvariant();
         appliedVoucher = await context.Vouchers
             .FromSqlInterpolated($"SELECT * FROM \"Vouchers\" WHERE LOWER(\"Code\") = {voucherCode.ToLowerInvariant()} FOR UPDATE")
             .FirstOrDefaultAsync(cancellationToken);
@@ -1353,7 +1338,7 @@ app.MapPost("/api/orders", async (
     var emailSent = await SendOrderConfirmationEmailAsync(
         configuration,
         logger,
-        dto.Email!,
+        order.CustomerEmail!,
         order,
         details.Select(detail =>
             $"{products[detail.ProductId].Name} x {detail.Quantity} - {detail.UnitPrice * detail.Quantity:N0} đ").ToList(),
@@ -1385,7 +1370,7 @@ app.MapGet("/api/orders/user/{userId:int}", async (
     int userId,
     CancellationToken cancellationToken) =>
 {
-    var customer = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var customer = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (customer is null) return Results.Unauthorized();
     if (customer.Role != UserRole.Customer || customer.Id != userId)
         return Results.StatusCode(StatusCodes.Status403Forbidden);
@@ -1449,7 +1434,7 @@ app.MapGet("/api/orders/user/{userId:int}/{orderId:int}", async (
     int orderId,
     CancellationToken cancellationToken) =>
 {
-    var customer = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var customer = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (customer is null) return Results.Unauthorized();
     if (customer.Role != UserRole.Customer || customer.Id != userId)
         return Results.StatusCode(StatusCodes.Status403Forbidden);
@@ -1511,16 +1496,22 @@ app.MapGet("/api/orders/user/{userId:int}/{orderId:int}", async (
     .Produces(StatusCodes.Status200OK)
     .Produces(StatusCodes.Status404NotFound);
 
-app.MapGet("/api/orders/lookup", async (
-    AppDbContext context,
-    string orderCode,
-    string receiverPhone,
+// Keep the existing GET contract for older clients while the storefront uses a JSON body.
+app.MapGet("/api/orders/lookup", LookupOrderAsync);
+app.MapPost("/api/orders/lookup", (AppDbContext context, HttpContext httpContext, OrderLookupDto dto,
     CancellationToken cancellationToken) =>
+    LookupOrderAsync(context, httpContext, dto.OrderCode, dto.ReceiverPhone, cancellationToken))
+    .WithSummary("Tra cứu trạng thái đơn bằng mã đơn và số điện thoại");
+
+static async Task<IResult> LookupOrderAsync(AppDbContext context, HttpContext httpContext,
+    string? orderCode, string? receiverPhone, CancellationToken cancellationToken)
 {
+    httpContext.Response.Headers.CacheControl = "no-store";
     if (string.IsNullOrWhiteSpace(orderCode) || string.IsNullOrWhiteSpace(receiverPhone))
         return Results.BadRequest(new { message = "Vui lòng nhập mã đơn hàng và số điện thoại người nhận." });
 
-    var normalizedCode = orderCode.Trim().ToLower();
+    if (orderCode.Length > 100 || receiverPhone.Length > 200) return Results.BadRequest(new { message = "Thông tin tra cứu không hợp lệ." });
+    var normalizedCode = orderCode.Trim().ToLowerInvariant();
     var normalizedPhone = receiverPhone.Trim();
     var order = await context.Orders
         .AsNoTracking()
@@ -1547,8 +1538,7 @@ app.MapGet("/api/orders/lookup", async (
                     status = history.Status.ToString(),
                     changedAt = history.ChangedAt,
                     carrier = history.Carrier,
-                    trackingNumber = history.TrackingNumber,
-                    note = history.Note
+                    trackingNumber = history.TrackingNumber
                 })
                 .ToList()
         })
@@ -1557,15 +1547,11 @@ app.MapGet("/api/orders/lookup", async (
     return order is null
         ? Results.NotFound(new { message = "Không tìm thấy đơn hàng hoặc thông tin xác minh không khớp." })
         : Results.Ok(order);
-})
-    .WithSummary("Tra cứu trạng thái đơn bằng mã đơn và số điện thoại")
-    .WithDescription("Chỉ trả trạng thái và thông tin vận chuyển sau khi mã đơn khớp số điện thoại người nhận.")
-    .Produces(StatusCodes.Status200OK)
-    .Produces(StatusCodes.Status400BadRequest)
-    .Produces(StatusCodes.Status404NotFound);
+}
 
-app.MapGet("/api/orders/{id:int}", async (AppDbContext context, int id) =>
+app.MapGet("/api/orders/{id:int}", async (AppDbContext context, HttpContext httpContext, int id) =>
 {
+    httpContext.Response.Headers.CacheControl = "no-store";
     var order = await context.Orders
         .Include(o => o.OrderDetails).ThenInclude(d => d.Product)
         .Include(o => o.User)
@@ -1663,7 +1649,7 @@ app.MapPost("/api/orders/{id:int}/requests", async Task<IResult> (
     CreateOrderActionRequest request,
     CancellationToken cancellationToken) =>
 {
-    var customer = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var customer = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (customer is null) return Results.Unauthorized();
     if (customer.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
     var requestType = request.RequestType?.Trim();
@@ -1678,9 +1664,7 @@ app.MapPost("/api/orders/{id:int}/requests", async Task<IResult> (
         .FirstOrDefaultAsync(current => current.Id == id && current.UserId == customer.Id, cancellationToken);
     if (order is null) return Results.NotFound(new { message = "Không tìm thấy đơn hàng thuộc tài khoản của bạn." });
     var normalizedType = string.Equals(requestType, "Cancel", StringComparison.OrdinalIgnoreCase) ? "Cancel" : "Refund";
-    var isEligible = normalizedType == "Cancel"
-        ? order.Status is OrderStatus.Pending or OrderStatus.Confirmed
-        : order.Status == OrderStatus.Completed;
+    var isEligible = OrderWorkflow.ReviewStatus(normalizedType, order.Status, approve: true).HasValue;
     if (!isEligible)
         return Results.Conflict(new
         {
@@ -1716,14 +1700,9 @@ app.MapPost("/api/orders/{id:int}/requests", async Task<IResult> (
     }
     try
     {
-        await orderNotifications.Clients.All.SendAsync("OrderActionRequested", new
-        {
-            requestId = actionRequest.Id,
-            orderId = order.Id,
-            orderCode = order.OrderCode,
-            requestType = actionRequest.RequestType,
-            receivedAt = DateTimeOffset.UtcNow
-        }, cancellationToken);
+        // Shared realtime connection: clients refetch their authorized data.
+        // Never put order identifiers or customer details in this invalidation.
+        await orderNotifications.Clients.All.SendAsync("OrderActionRequested", cancellationToken);
     }
     catch (Exception exception)
     {
@@ -1755,7 +1734,7 @@ app.MapGet("/api/orders/{id:int}/requests/{requestId:int}", async Task<IResult> 
     int requestId,
     CancellationToken cancellationToken) =>
 {
-    var customer = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var customer = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (customer is null) return Results.Unauthorized();
     if (customer.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
     var actionRequest = await context.OrderActionRequests
@@ -1794,7 +1773,7 @@ app.MapGet("/api/admin/order-requests", async Task<IResult> (
     string? status,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (!string.IsNullOrWhiteSpace(status)
@@ -1851,7 +1830,7 @@ app.MapPost("/api/admin/order-requests/{requestId:int}/review", async Task<IResu
     ReviewOrderActionRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if ((request.Note?.Trim().Length ?? 0) > 500)
@@ -1873,12 +1852,7 @@ app.MapPost("/api/admin/order-requests/{requestId:int}/review", async Task<IResu
     await context.Entry(order).Collection(current => current.StatusHistory).LoadAsync(cancellationToken);
     await context.Entry(order).Reference(current => current.User).LoadAsync(cancellationToken);
 
-    var newStatus = actionRequest.RequestType switch
-    {
-        "Cancel" when order.Status is OrderStatus.Pending or OrderStatus.Confirmed => OrderStatus.Cancelled,
-        "Refund" when order.Status == OrderStatus.Completed => OrderStatus.Refunded,
-        _ => (OrderStatus?)null
-    };
+    var newStatus = OrderWorkflow.ReviewStatus(actionRequest.RequestType, order.Status, request.Approve);
     if (newStatus is null)
         return Results.Conflict(new { message = "Trạng thái đơn không còn phù hợp để duyệt yêu cầu. Hãy tải lại dữ liệu." });
 
@@ -1886,10 +1860,10 @@ app.MapPost("/api/admin/order-requests/{requestId:int}/review", async Task<IResu
     var now = DateTimeOffset.UtcNow;
     if (request.Approve)
     {
-        if ((actionRequest.RequestType == "Cancel" && order.Status == OrderStatus.Confirmed && order.InventoryReserved)
-            || actionRequest.RequestType == "Refund")
+        if (OrderWorkflow.ShouldRestoreStock(newStatus.Value, order.InventoryReserved))
         {
-            foreach (var item in order.OrderDetails)
+            // Lock products in the same order as confirmation and failed delivery.
+            foreach (var item in order.OrderDetails.OrderBy(item => item.ProductId))
             {
                 var restored = await context.Products
                     .Where(product => product.Id == item.ProductId && product.StockQuantity <= int.MaxValue - item.Quantity)
@@ -1918,9 +1892,7 @@ app.MapPost("/api/admin/order-requests/{requestId:int}/review", async Task<IResu
             Status = newStatus.Value,
             ChangedAt = now.UtcDateTime,
             ChangedByName = manager.FullName,
-            Note = note ?? (newStatus == OrderStatus.Cancelled
-                ? $"Quản lý đã duyệt yêu cầu hủy đơn: {actionRequest.Reason}"
-                : $"Quản lý đã duyệt hoàn trả linh kiện: {actionRequest.Reason}")
+            Note = OrderWorkflow.ApprovalNote(newStatus.Value, note, actionRequest.Reason)
         });
     }
 
@@ -2012,7 +1984,7 @@ app.MapGet("/api/orders", async (
     bool? pendingCod,
     CancellationToken cancellationToken) =>
 {
-    var staffUser = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var staffUser = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (staffUser is null) return Results.Unauthorized();
     if (staffUser.Role is not (UserRole.Staff or UserRole.Manager or UserRole.Admin))
         return Results.StatusCode(StatusCodes.Status403Forbidden);
@@ -2090,7 +2062,7 @@ app.MapPost("/api/orders/{id:int}/confirm", async (
     ConfirmOrderDto dto,
     CancellationToken cancellationToken) =>
 {
-    var staffUser = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var staffUser = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (staffUser is null) return Results.Unauthorized();
     if (staffUser.Role is not (UserRole.Staff or UserRole.Manager or UserRole.Admin))
         return Results.StatusCode(StatusCodes.Status403Forbidden);
@@ -2126,7 +2098,7 @@ app.MapPost("/api/orders/{id:int}/confirm", async (
     }
     order.Status = OrderStatus.Confirmed;
 
-    foreach (var item in order.OrderDetails)
+    foreach (var item in order.OrderDetails.OrderBy(item => item.ProductId))
     {
     if (order.InventoryReserved)
     {
@@ -2236,7 +2208,7 @@ app.MapPut("/api/orders/{id:int}/status", async (
     UpdateOrderStatusDto dto,
     CancellationToken cancellationToken) =>
 {
-    var staffUser = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var staffUser = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (staffUser is null) return Results.Unauthorized();
     if (staffUser.Role is not (UserRole.Staff or UserRole.Manager or UserRole.Admin))
         return Results.StatusCode(StatusCodes.Status403Forbidden);
@@ -2314,12 +2286,12 @@ app.MapPut("/api/orders/{id:int}/status", async (
         return Results.Conflict(new { message = "Trạng thái đơn vừa được nhân viên khác cập nhật. Hãy tải lại đơn hàng." });
     }
 
-    if ((newStatus is OrderStatus.Cancelled or OrderStatus.DeliveryFailed) && order.InventoryReserved)
+    if (OrderWorkflow.ShouldRestoreStock(newStatus, order.InventoryReserved))
     {
-        foreach (var item in order.OrderDetails)
+        foreach (var item in order.OrderDetails.OrderBy(item => item.ProductId))
         {
             var restored = await context.Products
-                .Where(product => product.Id == item.ProductId)
+                .Where(product => product.Id == item.ProductId && product.StockQuantity <= int.MaxValue - item.Quantity)
                 .ExecuteUpdateAsync(updates => updates
                     .SetProperty(product => product.StockQuantity, product => product.StockQuantity + item.Quantity),
                     cancellationToken);
@@ -2411,7 +2383,7 @@ app.MapPost("/api/orders/{id:int}/cod-reconciliation", async Task<IResult> (
     IHubContext<OrderNotificationsHub> notifications, ILogger<Program> logger,
     int id, ReconcileCodDto dto, CancellationToken cancellationToken) =>
 {
-    var actor = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var actor = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (actor is null) return Results.Unauthorized();
     if (actor.Role is not (UserRole.Staff or UserRole.Manager)) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -2709,7 +2681,7 @@ static async Task<BuildSuggestion> RecommendPcBuildAsync(
     }).ToList();
     var totalPrice = items.Sum(item => item.LineTotal);
 
-    var actor = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var actor = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     context.AuditLogs.Add(new AuditLog
     {
         Action = "AI_BUILD_RECOMMENDATION",
@@ -2912,7 +2884,7 @@ app.MapGet("/api/staff/customers", async Task<IResult> (
     string? search,
     CancellationToken cancellationToken) =>
 {
-    var staffUser = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var staffUser = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (staffUser is null) return Results.Unauthorized();
     if (staffUser.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -2975,7 +2947,7 @@ app.MapPost("/api/staff/compatibility-check", async Task<IResult> (
     CheckPcCompatibilityRequest request,
     CancellationToken cancellationToken) =>
 {
-    var staffUser = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var staffUser = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (staffUser is null) return Results.Unauthorized();
     if (staffUser.Role is not (UserRole.Staff or UserRole.Manager or UserRole.Admin))
         return Results.StatusCode(StatusCodes.Status403Forbidden);
@@ -3124,7 +3096,7 @@ app.MapGet("/api/staff/customers/{customerId:int}", async Task<IResult> (
     int customerId,
     CancellationToken cancellationToken) =>
 {
-    var staffUser = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var staffUser = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (staffUser is null) return Results.Unauthorized();
     if (staffUser.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -3261,7 +3233,7 @@ app.MapGet("/api/builds/user/{userId:int}/{buildId:int}", async Task<IResult> (
     int buildId,
     CancellationToken cancellationToken) =>
 {
-    var authenticatedUser = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var authenticatedUser = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (authenticatedUser is null) return Results.Unauthorized();
     if (authenticatedUser.Id != userId || authenticatedUser.Role != UserRole.Customer)
         return Results.StatusCode(StatusCodes.Status403Forbidden);
@@ -3309,7 +3281,7 @@ app.MapPost("/api/builds/user/{userId:int}", async Task<IResult> (
     SavePcBuildRequest request,
     CancellationToken cancellationToken) =>
 {
-    var authenticatedUser = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var authenticatedUser = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (authenticatedUser is null) return Results.Unauthorized();
     if (authenticatedUser.Id != userId || authenticatedUser.Role != UserRole.Customer)
         return Results.StatusCode(StatusCodes.Status403Forbidden);
@@ -3388,8 +3360,9 @@ app.MapPost("/api/builds/user/{userId:int}", async Task<IResult> (
     .Produces(StatusCodes.Status403Forbidden)
     .Produces(StatusCodes.Status404NotFound);
 
-app.MapGet("/api/staff/support-tickets", () =>
+app.MapGet("/api/staff/support-tickets", (IWebHostEnvironment environment) =>
 {
+    if (!environment.IsDevelopment()) return Results.Ok(Array.Empty<object>());
     return Results.Ok(new[]
     {
         new { id = 1, customer = "Nguyễn Văn A", subject = "Tư vấn nâng cấp RAM DDR5", status = "Open", createdAt = DateTime.UtcNow.AddHours(-2) },
@@ -3413,7 +3386,7 @@ app.MapGet("/api/admin/audit-logs", async Task<IResult> (
     int page = 1,
     int pageSize = 50) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (fromDate.HasValue && toDate.HasValue && fromDate > toDate)
@@ -3475,7 +3448,7 @@ app.MapGet("/api/admin/audit-logs/export", async Task<IResult> (
     string format,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (fromDate.HasValue && toDate.HasValue && fromDate > toDate)
@@ -3563,7 +3536,7 @@ app.MapGet("/api/admin/stats", async (
     int? categoryId,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -3922,7 +3895,7 @@ app.MapPost("/api/admin/reports/export", async Task<IResult> (
     ReportExportRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (request.Format is not ("xls" or "pdf"))
@@ -3964,7 +3937,7 @@ app.MapGet("/api/admin/users", async Task<IResult> (
     IDataProtectionProvider dataProtectionProvider,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4073,7 +4046,7 @@ app.MapGet("/api/admin/accounts", async Task<IResult> (
     string? status,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (!string.IsNullOrWhiteSpace(role)
@@ -4131,7 +4104,7 @@ app.MapGet("/api/admin/accounts/{id:int}", async Task<IResult> (
     int id,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4167,7 +4140,7 @@ app.MapPost("/api/admin/accounts", async Task<IResult> (
     CreateStaffAccountRequest request,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4184,6 +4157,7 @@ app.MapPost("/api/admin/accounts", async Task<IResult> (
         || (role is not (UserRole.Staff or UserRole.Manager)
             && !(role == UserRole.Admin && IsProtectedAdminEmail(email))))
         return Results.BadRequest(new { message = "Chỉ được tạo Nhân viên/Quản lý; Admin chỉ được tạo cho supportadmin@pcstore.com." });
+    if (role == UserRole.Admin && administrator.Role != UserRole.Admin) return Results.StatusCode(403);
     if (IsProtectedAdminEmail(email) && role != UserRole.Admin)
         return Results.BadRequest(new { message = "Email supportadmin@pcstore.com chỉ được tạo với vai trò Admin bảo vệ." });
     if (await context.Users.AnyAsync(user => user.Email.ToLower() == email, cancellationToken))
@@ -4267,7 +4241,7 @@ app.MapPost("/api/admin/accounts/{id:int}/reset-password", async Task<IResult> (
     int id,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (administrator.Id == id)
@@ -4275,10 +4249,12 @@ app.MapPost("/api/admin/accounts/{id:int}/reset-password", async Task<IResult> (
 
     var account = await context.Users.FirstOrDefaultAsync(user => user.Id == id, cancellationToken);
     if (account is null) return Results.NotFound(new { message = "Không tìm thấy tài khoản." });
+    if (account.Role == UserRole.Admin && administrator.Role != UserRole.Admin) return Results.StatusCode(403);
     if (IsProtectedAdminAccount(account.Email))
         return Results.Conflict(new { message = "Tài khoản Admin bảo vệ không thể bị đặt lại mật khẩu từ quản lý tài khoản." });
     var temporaryPassword = GenerateTemporaryAccountPassword();
     await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+    account.SessionVersion = Guid.NewGuid();
     account.PasswordHash = BCrypt.Net.BCrypt.HashPassword(temporaryPassword);
     account.PasswordResetTokenHash = null;
     account.PasswordResetExpiresAt = null;
@@ -4323,7 +4299,7 @@ app.MapGet("/api/admin/role-permissions/{role}", async Task<IResult> (
     string role,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (!Enum.TryParse<UserRole>(role, true, out var selectedRole) || !Enum.IsDefined(selectedRole))
@@ -4368,7 +4344,7 @@ app.MapPut("/api/admin/role-permissions/{role}", async Task<IResult> (
     UpdateRolePermissionsRequest request,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (!Enum.TryParse<UserRole>(role, true, out var selectedRole) || !Enum.IsDefined(selectedRole)
@@ -4444,7 +4420,7 @@ app.MapPut("/api/admin/users/{id:int}/role", async Task<IResult> (
     UpdateUserRoleDto dto,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (administrator.Id == id)
@@ -4453,10 +4429,14 @@ app.MapPut("/api/admin/users/{id:int}/role", async Task<IResult> (
         return Results.BadRequest(new { message = "Vai trò không hợp lệ." });
     var user = await context.Users.FirstOrDefaultAsync(account => account.Id == id, cancellationToken);
     if (user is null) return Results.NotFound(new { message = "Không tìm thấy người dùng." });
+    if (user.Role == UserRole.Admin && administrator.Role != UserRole.Admin) return Results.StatusCode(403);
     if (IsProtectedAdminAccount(user.Email))
         return Results.Conflict(new { message = "Không thể thay đổi vai trò của tài khoản Admin bảo vệ." });
     var previousRole = user.Role;
     if (previousRole == role) return Results.Ok(new { message = "Vai trò không thay đổi.", role = role.ToString() });
+    if (administrator.Role != UserRole.Admin && role == UserRole.Admin)
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    user.SessionVersion = Guid.NewGuid();
     user.Role = role;
     user.UpdatedAt = DateTime.UtcNow;
     context.AuditLogs.Add(new AuditLog
@@ -4486,15 +4466,17 @@ app.MapPut("/api/admin/users/{id:int}/toggle-active", async Task<IResult> (
     int id,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (administrator.Id == id)
         return Results.Conflict(new { message = "Không thể khóa hoặc mở khóa Admin đang đăng nhập." });
     var user = await context.Users.FirstOrDefaultAsync(account => account.Id == id, cancellationToken);
     if (user is null) return Results.NotFound(new { message = "Không tìm thấy người dùng." });
+    if (user.Role == UserRole.Admin && administrator.Role != UserRole.Admin) return Results.StatusCode(403);
     if (IsProtectedAdminAccount(user.Email))
         return Results.Conflict(new { message = "Không thể khóa hoặc thay đổi trạng thái tài khoản Admin bảo vệ." });
+    user.SessionVersion = Guid.NewGuid();
     user.IsActive = !user.IsActive;
     user.UpdatedAt = DateTime.UtcNow;
     context.AuditLogs.Add(new AuditLog
@@ -4522,7 +4504,7 @@ app.MapGet("/api/admin/categories", async Task<IResult> (
     IDataProtectionProvider dataProtectionProvider,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4556,7 +4538,7 @@ app.MapPost("/api/admin/categories", async Task<IResult> (
     CreateCategoryRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4623,7 +4605,7 @@ app.MapPut("/api/admin/categories/{id:int}", async Task<IResult> (
     UpdateCategoryRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4692,7 +4674,7 @@ app.MapPatch("/api/admin/categories/{id:int}/active", async Task<IResult> (
     SetCatalogActiveRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4720,7 +4702,7 @@ app.MapGet("/api/admin/brands", async Task<IResult> (
     IDataProtectionProvider dataProtectionProvider,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4754,7 +4736,7 @@ app.MapPost("/api/admin/brands", async Task<IResult> (
     CreateBrandRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4819,7 +4801,7 @@ app.MapPut("/api/admin/brands/{id:int}", async Task<IResult> (
     UpdateBrandRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4890,7 +4872,7 @@ app.MapPatch("/api/admin/brands/{id:int}/active", async Task<IResult> (
     SetCatalogActiveRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4918,7 +4900,7 @@ app.MapGet("/api/admin/products", async Task<IResult> (
     IDataProtectionProvider dataProtectionProvider,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4976,7 +4958,7 @@ app.MapPost("/api/admin/products", async Task<IResult> (
     CreateProductRequest dto,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -4992,8 +4974,8 @@ app.MapPost("/api/admin/products", async Task<IResult> (
         Description = string.IsNullOrWhiteSpace(dto.Description) ? null : dto.Description.Trim(),
         Price = dto.Price,
         PromotionalPrice = dto.PromotionalPrice,
-        PromotionStartsAt = dto.PromotionStartsAt,
-        PromotionEndsAt = dto.PromotionEndsAt,
+        PromotionStartsAt = dto.PromotionStartsAt?.ToUniversalTime(),
+        PromotionEndsAt = dto.PromotionEndsAt?.ToUniversalTime(),
         StockQuantity = dto.StockQuantity,
         CategoryId = dto.CategoryId,
         ImageUrl = string.IsNullOrWhiteSpace(dto.ImageUrl) ? null : dto.ImageUrl.Trim(),
@@ -5038,7 +5020,7 @@ app.MapPut("/api/admin/products/{id:int}", async Task<IResult> (
     CreateProductRequest dto,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -5067,8 +5049,8 @@ app.MapPut("/api/admin/products/{id:int}", async Task<IResult> (
     product.Description = string.IsNullOrWhiteSpace(dto.Description) ? null : dto.Description.Trim();
     product.Price = dto.Price;
     product.PromotionalPrice = dto.PromotionalPrice;
-    product.PromotionStartsAt = dto.PromotionStartsAt;
-    product.PromotionEndsAt = dto.PromotionEndsAt;
+    product.PromotionStartsAt = dto.PromotionStartsAt?.ToUniversalTime();
+    product.PromotionEndsAt = dto.PromotionEndsAt?.ToUniversalTime();
     product.StockQuantity = dto.StockQuantity;
     product.CategoryId = dto.CategoryId;
     product.ImageUrl = string.IsNullOrWhiteSpace(dto.ImageUrl) ? null : dto.ImageUrl.Trim();
@@ -5120,7 +5102,7 @@ app.MapPut("/api/admin/products/{id:int}/stock", async Task<IResult> (
     UpdateStockDto dto,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (dto.StockQuantity < 0) return Results.BadRequest(new { message = "Tồn kho không được là số âm." });
@@ -5149,7 +5131,7 @@ app.MapGet("/api/admin/inventory", async Task<IResult> (
     string? stockStatus,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (categoryId is <= 0)
@@ -5159,9 +5141,9 @@ app.MapGet("/api/admin/inventory", async Task<IResult> (
         return Results.BadRequest(new { message = "Trạng thái tồn kho không hợp lệ." });
 
     var normalizedSearch = searchTerm?.Trim().ToLowerInvariant();
+    var heldDetails = HeldInventoryDetails(context);
     var inventoryItems = await context.Products
         .AsNoTracking()
-        .Include(product => product.Category)
         .Where(product => !categoryId.HasValue || product.CategoryId == categoryId.Value)
         .Where(product => string.IsNullOrEmpty(normalizedSearch)
             || product.Name.ToLower().Contains(normalizedSearch)
@@ -5176,24 +5158,16 @@ app.MapGet("/api/admin/inventory", async Task<IResult> (
             CategoryName = product.Category!.Name,
             product.StockQuantity,
             product.LowStockThreshold,
-            product.WarehouseLocation
+            product.WarehouseLocation,
+            HeldQuantity = heldDetails
+                .Where(detail => detail.ProductId == product.Id)
+                .Sum(detail => (long?)detail.Quantity) ?? 0L
         })
         .ToListAsync(cancellationToken);
 
-    var productIds = inventoryItems.Select(product => product.Id).ToList();
-    var heldQuantities = await context.OrderDetails
-        .AsNoTracking()
-        .Where(detail => detail.Order != null
-            && productIds.Contains(detail.ProductId)
-            && detail.Order.InventoryReserved
-            && (detail.Order.Status == OrderStatus.Confirmed || detail.Order.Status == OrderStatus.Shipping))
-        .GroupBy(detail => detail.ProductId)
-        .Select(group => new { ProductId = group.Key, Quantity = group.Sum(detail => detail.Quantity) })
-        .ToDictionaryAsync(item => item.ProductId, item => item.Quantity, cancellationToken);
-
     var result = inventoryItems.Select(product =>
     {
-        var heldQuantity = heldQuantities.GetValueOrDefault(product.Id);
+        var heldQuantity = product.HeldQuantity;
         var availableQuantity = product.StockQuantity;
         var status = availableQuantity <= 0
             ? "OutOfStock"
@@ -5234,7 +5208,7 @@ app.MapPost("/api/admin/inventory/{id:int}/receive", async Task<IResult> (
     ReceiveInventoryRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (request.Quantity <= 0 || (request.UnitCost.HasValue && request.UnitCost.Value < 0)
@@ -5247,11 +5221,11 @@ app.MapPost("/api/admin/inventory/{id:int}/receive", async Task<IResult> (
         .FromSqlInterpolated($"SELECT * FROM \"Products\" WHERE \"Id\" = {id} FOR UPDATE")
         .FirstOrDefaultAsync(cancellationToken);
     if (product is null) return Results.NotFound(new { message = "Không tìm thấy linh kiện." });
-    if (request.Quantity > int.MaxValue - product.StockQuantity)
-        return Results.BadRequest(new { message = "Số lượng nhập vượt giới hạn tồn kho cho phép." });
-
     var beforeAvailable = product.StockQuantity;
     var heldQuantity = await GetHeldInventoryQuantityAsync(context, id, cancellationToken);
+    if (!OrderWorkflow.CanReceiveStock(beforeAvailable, heldQuantity, request.Quantity))
+        return Results.BadRequest(new { message = "Số lượng nhập vượt giới hạn tồn kho cho phép, tính cả hàng đang giữ." });
+
     product.StockQuantity += request.Quantity;
     context.AuditLogs.Add(CreateInventoryAuditLog(
         httpContext,
@@ -5300,7 +5274,7 @@ app.MapPost("/api/admin/inventory/{id:int}/adjust", async Task<IResult> (
     AdjustInventoryRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (request.ActualStock < 0 || request.ActualStock > 2_000_000_000
@@ -5323,7 +5297,7 @@ app.MapPost("/api/admin/inventory/{id:int}/adjust", async Task<IResult> (
 
     var actualBefore = product.StockQuantity + heldQuantity;
     var availableBefore = product.StockQuantity;
-    product.StockQuantity = request.ActualStock - heldQuantity;
+    product.StockQuantity = checked((int)(request.ActualStock - heldQuantity));
     context.AuditLogs.Add(CreateInventoryAuditLog(
         httpContext,
         manager,
@@ -5370,7 +5344,7 @@ app.MapPatch("/api/admin/inventory/{id:int}/threshold", async Task<IResult> (
     UpdateLowStockThresholdRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (request.Threshold is < 0 or > 1_000_000)
@@ -5405,7 +5379,7 @@ app.MapPut("/api/admin/products/{id:int}/warehouse-location", async (
     UpdateWarehouseLocationRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     var location = request.WarehouseLocation?.Trim();
@@ -5436,7 +5410,7 @@ app.MapPut("/api/admin/products/{id:int}/price", async Task<IResult> (
     UpdatePriceDto dto,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (dto.Price <= 0) return Results.BadRequest(new { message = "Giá sản phẩm phải lớn hơn 0." });
@@ -5466,7 +5440,7 @@ app.MapDelete("/api/admin/products/{id:int}", async Task<IResult> (
     int id,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     var product = await context.Products.FirstOrDefaultAsync(item => item.Id == id, cancellationToken);
@@ -5492,7 +5466,7 @@ app.MapPatch("/api/admin/products/{id:int}/active", async Task<IResult> (
     SetCatalogActiveRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -5520,7 +5494,7 @@ app.MapGet("/api/admin/vouchers", async Task<IResult> (
     IDataProtectionProvider dataProtectionProvider,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -5558,7 +5532,7 @@ app.MapPost("/api/admin/vouchers", async Task<IResult> (
     CreateVoucherRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -5576,8 +5550,8 @@ app.MapPost("/api/admin/vouchers", async Task<IResult> (
         MinimumOrderAmount = request.MinimumOrderAmount,
         MaximumDiscountAmount = request.MaximumDiscountAmount,
         UsageLimit = request.UsageLimit,
-        StartsAt = request.StartsAt,
-        EndsAt = request.EndsAt,
+        StartsAt = request.StartsAt.ToUniversalTime(),
+        EndsAt = request.EndsAt.ToUniversalTime(),
         IsActive = true,
         CreatedAt = DateTimeOffset.UtcNow,
         UpdatedAt = DateTimeOffset.UtcNow
@@ -5592,9 +5566,13 @@ app.MapPost("/api/admin/vouchers", async Task<IResult> (
     {
         await context.SaveChangesAsync(cancellationToken);
     }
-    catch (DbUpdateException exception)
+    catch (DbUpdateException exception) when (exception.InnerException is PostgresException
     {
-        app.Logger.LogWarning(exception, "Database rejected voucher code {VoucherCode}.", normalizedCode);
+        SqlState: PostgresErrorCodes.UniqueViolation,
+        ConstraintName: "IX_Vouchers_Code" or "IX_Vouchers_Code_Lower"
+    })
+    {
+        app.Logger.LogInformation("Voucher code {VoucherCode} was rejected because the code already exists.", normalizedCode);
         return Results.Conflict(new { message = "Mã voucher đã tồn tại." });
     }
     return Results.Created($"/api/admin/vouchers/{voucher.Id}", new { voucher.Id, voucher.Code });
@@ -5615,7 +5593,7 @@ app.MapPut("/api/admin/vouchers/{id:int}", async Task<IResult> (
     CreateVoucherRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -5644,8 +5622,8 @@ app.MapPut("/api/admin/vouchers/{id:int}", async Task<IResult> (
     voucher.MinimumOrderAmount = request.MinimumOrderAmount;
     voucher.MaximumDiscountAmount = request.MaximumDiscountAmount;
     voucher.UsageLimit = request.UsageLimit;
-    voucher.StartsAt = request.StartsAt;
-    voucher.EndsAt = request.EndsAt;
+    voucher.StartsAt = request.StartsAt.ToUniversalTime();
+    voucher.EndsAt = request.EndsAt.ToUniversalTime();
     voucher.UpdatedAt = DateTimeOffset.UtcNow;
     var newState = new
     {
@@ -5667,9 +5645,13 @@ app.MapPut("/api/admin/vouchers/{id:int}", async Task<IResult> (
     {
         await context.SaveChangesAsync(cancellationToken);
     }
-    catch (DbUpdateException exception)
+    catch (DbUpdateException exception) when (exception.InnerException is PostgresException
     {
-        app.Logger.LogWarning(exception, "Database rejected voucher update for {VoucherId}.", id);
+        SqlState: PostgresErrorCodes.UniqueViolation,
+        ConstraintName: "IX_Vouchers_Code" or "IX_Vouchers_Code_Lower"
+    })
+    {
+        app.Logger.LogInformation("Voucher update for {VoucherId} was rejected because the code already exists.", id);
         return Results.Conflict(new { message = "Mã voucher đã tồn tại." });
     }
     return Results.Ok(new { message = "Cập nhật voucher thành công." });
@@ -5691,7 +5673,7 @@ app.MapPatch("/api/admin/vouchers/{id:int}/active", async Task<IResult> (
     SetCatalogActiveRequest request,
     CancellationToken cancellationToken) =>
 {
-    var manager = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var manager = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (manager is null) return Results.Unauthorized();
     if (manager.Role is not (UserRole.Manager or UserRole.Admin) && !httpContext.Items.ContainsKey("RolePermissionAuthorized")) return Results.StatusCode(StatusCodes.Status403Forbidden);
     var voucher = await context.Vouchers.FirstOrDefaultAsync(item => item.Id == id, cancellationToken);
@@ -5724,7 +5706,7 @@ app.MapPost("/api/vouchers/validate", async Task<IResult> (
     httpContext.Response.Headers.CacheControl = "no-store";
     if (httpContext.Request.Headers.ContainsKey("Authorization"))
     {
-        var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+        var user = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
         if (user is null) return Results.Unauthorized();
         if (user.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
     }
@@ -5762,7 +5744,7 @@ app.MapGet("/api/admin/system-configuration", async Task<IResult> (
     GeminiClient gemini,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -5826,7 +5808,7 @@ app.MapPost("/api/admin/system-configuration/test-database", async Task<IResult>
     DatabaseConfigurationRequest request,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (databaseConnectionProvider.IsManaged)
@@ -5901,7 +5883,7 @@ app.MapPost("/api/admin/system-configuration/test-ai", async Task<IResult> (
     AiConfigurationRequest request,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -5969,7 +5951,7 @@ app.MapPut("/api/admin/system-configuration", async Task<IResult> (
     UpdateSystemConfigurationRequest request,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -6092,7 +6074,7 @@ app.MapGet("/api/admin/settings", async Task<IResult> (
     IDataProtectionProvider dataProtectionProvider,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
     var settings = await context.SystemSettings.AsNoTracking()
@@ -6109,7 +6091,7 @@ app.MapPut("/api/admin/settings", async Task<IResult> (
     List<UpdateSettingDto> dtos,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (dtos.Count > 100 || dtos.Any(dto => string.IsNullOrWhiteSpace(dto.Key) || dto.Key.Length > 100 || dto.Value?.Length > 4000))
@@ -6140,7 +6122,7 @@ app.MapPost("/api/admin/backups", async Task<IResult> (
     DatabaseBackupService backupService,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -6167,7 +6149,8 @@ app.MapPost("/api/admin/backups", async Task<IResult> (
     }
     catch (InvalidOperationException exception)
     {
-        return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable, detail: exception.Message);
+        app.Logger.LogWarning("Backup unavailable. Type={ErrorType} TraceId={TraceId}", exception.GetType().Name, httpContext.TraceIdentifier);
+        return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable, detail: "Chưa thể tạo bản sao lưu. Vui lòng kiểm tra cấu hình sao lưu.");
     }
 })
     .WithSummary("Tạo bản sao lưu đầy đủ cơ sở dữ liệu")
@@ -6184,7 +6167,7 @@ app.MapPost("/api/admin/backups/{backupId}/restore", async Task<IResult> (
     DatabaseBackupService backupService,
     CancellationToken cancellationToken) =>
 {
-    var administrator = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var administrator = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (administrator is null) return Results.Unauthorized();
     if (administrator.Role != UserRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
 
@@ -6221,10 +6204,7 @@ app.MapPost("/api/admin/backups/{backupId}/restore", async Task<IResult> (
     {
         return Results.BadRequest(new { message = exception.Message });
     }
-    catch (InvalidOperationException exception)
-    {
-        return Results.Problem(statusCode: StatusCodes.Status500InternalServerError, detail: exception.Message);
-    }
+
 })
     .WithSummary("Phục hồi cơ sở dữ liệu từ bản sao lưu")
     .Produces(StatusCodes.Status200OK)
@@ -6269,10 +6249,22 @@ if (app.Environment.IsDevelopment())
     });
 }
 
-app.MapGet("/healthz", async Task<IResult> (AppDbContext context, CancellationToken cancellationToken) =>
-    await context.Database.CanConnectAsync(cancellationToken)
-        ? Results.Ok(new { status = "ready" })
-        : Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
+app.MapGet("/healthz", async Task<IResult> (HttpContext httpContext, AppDbContext context, CancellationToken cancellationToken) =>
+{
+    httpContext.Response.Headers.CacheControl = "no-store";
+    using var probe = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+    probe.CancelAfter(TimeSpan.FromSeconds(3));
+    try
+    {
+        return await context.Database.CanConnectAsync(probe.Token)
+            ? Results.Ok(new { status = "ready" })
+            : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    }
+    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && probe.IsCancellationRequested)
+    {
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    }
+});
 
 var storefront = app.Environment.WebRootFileProvider.GetFileInfo("index.html");
 if (storefront.Exists)
@@ -6288,6 +6280,39 @@ if (storefront.Exists)
 }
 
 app.Run();
+
+static async Task RecordServerFailureAsync(HttpContext httpContext, string? errorType)
+{
+    try
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(httpContext.RequestAborted);
+        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+        await using var scope = httpContext.RequestServices.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var route = (httpContext.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText ?? "(unknown)";
+        context.AuditLogs.Add(new AuditLog
+        {
+            Action = "SYSTEM_ERROR",
+            Module = "SYSTEM",
+            Status = "Failed",
+            Details = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                route,
+                errorType,
+                statusCode = errorType is null ? httpContext.Response.StatusCode : StatusCodes.Status500InternalServerError,
+                traceId = httpContext.TraceIdentifier,
+            }),
+            Timestamp = DateTime.UtcNow,
+        });
+        await context.SaveChangesAsync(timeout.Token);
+    }
+    catch (Exception exception) when (!httpContext.RequestAborted.IsCancellationRequested)
+    {
+        httpContext.RequestServices.GetRequiredService<ILogger<Program>>()
+            .LogWarning("Could not record request failure. Type={ErrorType} TraceId={TraceId}",
+                exception.GetType().Name, httpContext.TraceIdentifier);
+    }
+}
 
 static async Task InitializeCategoryAndBrandCatalogAsync(AppDbContext context)
 {
@@ -6475,20 +6500,19 @@ static AuditLog CreateInventoryAuditLog(
     Timestamp = DateTime.UtcNow
 };
 
-static async Task<int> GetHeldInventoryQuantityAsync(
+static IQueryable<OrderDetail> HeldInventoryDetails(AppDbContext context) =>
+    context.OrderDetails.AsNoTracking().Where(detail => detail.Order != null
+        && detail.Order.InventoryReserved
+        && (detail.Order.Status == OrderStatus.Pending
+            || detail.Order.Status == OrderStatus.Confirmed
+            || detail.Order.Status == OrderStatus.Shipping));
+
+static async Task<long> GetHeldInventoryQuantityAsync(
     AppDbContext context,
     int productId,
-    CancellationToken cancellationToken)
-{
-    return await context.OrderDetails
-        .AsNoTracking()
-        .Where(detail => detail.Order != null
-            && detail.ProductId == productId
-            && detail.Order.InventoryReserved
-            && (detail.Order.Status == OrderStatus.Confirmed || detail.Order.Status == OrderStatus.Shipping))
-        .SumAsync(detail => (int?)detail.Quantity, cancellationToken)
-        ?? 0;
-}
+    CancellationToken cancellationToken) =>
+    await HeldInventoryDetails(context).Where(detail => detail.ProductId == productId)
+        .SumAsync(detail => (long?)detail.Quantity, cancellationToken) ?? 0L;
 
 static async Task NotifyInventoryChangedAsync(
     IHubContext<OrderNotificationsHub> notifications,
@@ -7220,6 +7244,8 @@ static (string Module, string Action)? GetRolePermissionRequirement(string path,
         return ("orders", "update");
     if (normalizedPath.StartsWith("/api/staff/customers", StringComparison.OrdinalIgnoreCase))
         return ("customers", "view");
+    if (normalizedPath.Equals("/api/staff/support-tickets", StringComparison.OrdinalIgnoreCase))
+        return ("orders", "view");
     if (normalizedPath.Equals("/api/staff/compatibility-check", StringComparison.OrdinalIgnoreCase))
         return ("pcbuilder", "create");
 
@@ -7309,7 +7335,7 @@ static async Task<IResult> ChangeCartAsync(AppDbContext context, HttpContext htt
     CancellationToken cancellationToken)
 {
     httpContext.Response.Headers.CacheControl = "no-store";
-    var user = await GetActiveAuthenticatedUserAsync(context, httpContext, dataProtectionProvider, cancellationToken);
+    var user = await AccountSessions.AuthenticateAsync(context, httpContext, dataProtectionProvider, cancellationToken);
     if (user is null) return Results.Unauthorized();
     if (user.Role != UserRole.Customer) return Results.StatusCode(StatusCodes.Status403Forbidden);
     if (changes is null || changes.Count is < 1 or > 100
@@ -7353,44 +7379,6 @@ static async Task<IResult> ChangeCartAsync(AppDbContext context, HttpContext htt
     var cart = await ReadCartAsync(context, user.Id, cancellationToken);
     await transaction.CommitAsync(cancellationToken);
     return Results.Ok(new { userId = user.Id, items = cart });
-}
-
-static async Task<User?> GetActiveAuthenticatedUserAsync(
-    AppDbContext context,
-    HttpContext httpContext,
-    IDataProtectionProvider dataProtectionProvider,
-    CancellationToken cancellationToken)
-{
-    var authorization = httpContext.Request.Headers.Authorization.ToString();
-    if (!authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-        return null;
-
-    var token = authorization["Bearer ".Length..].Trim();
-    if (string.IsNullOrWhiteSpace(token))
-        return null;
-
-    string protectedPayload;
-    try
-    {
-        protectedPayload = dataProtectionProvider
-            .CreateProtector("PCSTORE.API.AccessToken.v1")
-            .Unprotect(token);
-    }
-    catch (CryptographicException)
-    {
-        return null;
-    }
-
-    var tokenParts = protectedPayload.Split('|', 2);
-    if (tokenParts.Length != 2
-        || !int.TryParse(tokenParts[0], out var userId)
-        || !long.TryParse(tokenParts[1], out var expiresAt)
-        || expiresAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
-        return null;
-
-    return await context.Users
-        .AsNoTracking()
-        .FirstOrDefaultAsync(user => user.Id == userId && user.IsActive, cancellationToken);
 }
 
 static string GenerateTemporaryAccountPassword()
@@ -7492,7 +7480,7 @@ static async Task<bool> SendOrderConfirmationEmailAsync(
     var host = configuration["Email:SmtpHost"];
     var fromAddress = configuration["Email:FromAddress"];
     if (string.IsNullOrWhiteSpace(host)
-        || !int.TryParse(configuration["Email:SmtpPort"], out var port)
+        || !int.TryParse(configuration["Email:SmtpPort"], out var port) || port is <= 0 or > 65535
         || !MailAddress.TryCreate(fromAddress, out var sender))
     {
         logger.LogWarning("Order {OrderCode} was saved, but SMTP email settings are missing or invalid.", order.OrderCode);
@@ -7542,22 +7530,26 @@ static async Task<bool> SendOrderConfirmationEmailAsync(
         if (!string.IsNullOrWhiteSpace(username))
             client.Credentials = new NetworkCredential(username, password);
 
-        await client.SendMailAsync(message, cancellationToken);
+        using var emailTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        emailTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+        await client.SendMailAsync(message, emailTimeout.Token);
         return true;
+    }
+    catch (OperationCanceledException)
+    {
+        logger.LogWarning("Order {OrderCode} was saved, but its confirmation email timed out or was cancelled.", order.OrderCode);
+        return false;
     }
     catch (SmtpException exception)
     {
-        logger.LogError(exception, "Order {OrderCode} was saved, but its confirmation email could not be sent.", order.OrderCode);
+        logger.LogWarning("Order {OrderCode} was saved, but its confirmation email failed with SMTP status {SmtpStatus}.",
+            order.OrderCode, exception.StatusCode);
         return false;
     }
-    catch (FormatException exception)
+    catch (Exception exception) when (exception is FormatException or ArgumentException or InvalidOperationException)
     {
-        logger.LogError(exception, "Order {OrderCode} was saved, but its email address configuration is invalid.", order.OrderCode);
-        return false;
-    }
-    catch (InvalidOperationException exception)
-    {
-        logger.LogError(exception, "Order {OrderCode} was saved, but SMTP could not send its confirmation email.", order.OrderCode);
+        logger.LogWarning("Order {OrderCode} was saved, but its confirmation email could not be sent ({ErrorType}).",
+            order.OrderCode, exception.GetType().Name);
         return false;
     }
 }
@@ -7707,6 +7699,8 @@ public class LoginDto
     public string Email { get; set; } = string.Empty;
     public string Password { get; set; } = string.Empty;
 }
+
+public sealed record OrderLookupDto(string? OrderCode, string? ReceiverPhone);
 
 public class ForgotPasswordDto
 {

@@ -30,7 +30,7 @@ export default function ProductGallery({ images, productName, fallback, frameCla
               aria-label={`Xem ảnh ${images.indexOf(url) + 1} của ${productName}`}
               aria-pressed={url === currentUrl}
               onClick={() => setSelectedUrl(url)}
-              className={`h-14 w-14 rounded-lg border bg-white p-1 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${url === currentUrl ? 'border-blue-600' : 'border-slate-200 hover:border-blue-400'}`}
+              className={`h-14 w-14 rounded-lg border bg-white p-1 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600 ${url === currentUrl ? 'border-brand-600' : 'border-slate-200 hover:border-brand-400'}`}
             >
               <img src={url} alt="" loading="lazy" onError={() => markFailed(url)} className="h-full w-full object-contain" />
             </button>

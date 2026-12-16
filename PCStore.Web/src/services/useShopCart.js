@@ -2,15 +2,65 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { cartService, getApiErrorMessage } from './api';
 import { withProductImages } from './catalogImages';
 
+export function readAccessToken() {
+  try {
+    return localStorage.getItem('pcstore_access_token');
+  } catch {
+    return null;
+  }
+}
+
 const guestKey = 'pcstore_guest_cart';
 
-function readGuestCart() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(guestKey) || '[]');
-    return Array.isArray(saved) ? saved : [];
-  } catch {
-    return [];
+const guestCartChanged = 'Giỏ hàng đã thay đổi ở tab khác. Vui lòng kiểm tra và thử lại.';
+
+function validGuestItems(saved) {
+  if (!Array.isArray(saved)) return [];
+
+  const seen = new Set();
+  const items = [];
+  for (const item of saved) {
+    if (!item || !Number.isSafeInteger(item.id) || item.id <= 0 || seen.has(item.id)
+        || !Number.isSafeInteger(item.quantity) || item.quantity <= 0
+        || !Number.isFinite(item.price) || item.price < 0
+        || typeof item.name !== 'string' || !item.name.trim()) continue;
+
+    seen.add(item.id);
+    items.push({
+      ...item,
+      imageUrl: typeof item.imageUrl === 'string' ? item.imageUrl : undefined,
+      stockQuantity: Number.isSafeInteger(item.stockQuantity) && item.stockQuantity >= 0 ? item.stockQuantity : 0,
+    });
   }
+  return items;
+}
+
+function readGuestCart() {
+  let revision = null;
+  try {
+    revision = localStorage.getItem(guestKey);
+    const saved = JSON.parse(revision || '[]');
+    return { items: validGuestItems(saved), revision };
+  } catch {
+    return { items: [], revision };
+  }
+}
+
+function writeGuestCart(items) {
+  const revision = JSON.stringify(items);
+  try {
+    localStorage.setItem(guestKey, revision);
+  } catch {
+    throw new Error('Không thể lưu giỏ hàng. Vui lòng bật lưu trữ trình duyệt hoặc giải phóng dung lượng.');
+  }
+  return { items, revision };
+}
+
+async function withGuestCartLock(action, onBusy) {
+  const locks = navigator.locks;
+  // Storage events and the revision check still work where Web Locks is unavailable.
+  if (!locks?.request) return action();
+  return locks.request(guestKey, { ifAvailable: true }, lock => lock ? action() : onBusy?.());
 }
 
 export function readCustomerCart(result, userId) {
@@ -35,9 +85,9 @@ export default function useShopCart(user, token) {
   async function load(lease) {
     lease.loading = true;
     try {
-      const items = lease.session.guest ? readGuestCart() : readCustomerCart(
-        await cartService.get({ sessionToken: lease.session.token, signal: lease.controller.signal }), lease.session.userId);
-      if (lease.isCurrent()) setSnapshot({ session: lease.session, items });
+      const data = lease.session.guest ? readGuestCart() : { items: readCustomerCart(
+        await cartService.get({ sessionToken: lease.session.token, signal: lease.controller.signal }), lease.session.userId) };
+      if (lease.isCurrent()) setSnapshot({ session: lease.session, ...data });
     } catch (error) {
       if (lease.isCurrent()) setSnapshot({ session: lease.session, items: [], error: getApiErrorMessage(error, 'Không thể tải giỏ hàng.') });
     } finally {
@@ -47,7 +97,7 @@ export default function useShopCart(user, token) {
 
   useEffect(() => {
     // The old shared key has no owner metadata and cannot be safely assigned to any session.
-    localStorage.removeItem('pcstore_cart');
+    try { localStorage.removeItem('pcstore_cart'); } catch { /* Storage may be disabled. */ }
     const controller = new AbortController();
     const lease = {
       session,
@@ -55,11 +105,20 @@ export default function useShopCart(user, token) {
       busy: false,
       loading: false,
       isCurrent: () => !controller.signal.aborted && active.current === lease
-        && localStorage.getItem('pcstore_access_token') === session.token,
+        && readAccessToken() === session.token,
     };
     active.current = lease;
     if (session.allowed) void load(lease);
-    return () => controller.abort();
+    const syncGuestCart = (event) => {
+      if (event.storageArea === localStorage && (event.key === guestKey || event.key === null) && lease.isCurrent()) {
+        setSnapshot({ session, ...readGuestCart() });
+      }
+    };
+    if (session.guest) window.addEventListener('storage', syncGuestCart);
+    return () => {
+      controller.abort();
+      if (session.guest) window.removeEventListener('storage', syncGuestCart);
+    };
   }, [session]);
 
   const currentSnapshot = snapshot?.session === session ? snapshot : null;
@@ -74,15 +133,28 @@ export default function useShopCart(user, token) {
     lease.busy = true;
     setPending(session);
     try {
-      return await action({
-        isCurrent: lease.isCurrent,
-        request: { sessionToken: session.token, signal: lease.controller.signal },
-        publish: (nextItems) => {
-          if (!lease.isCurrent()) return;
-          if (session.guest) localStorage.setItem(guestKey, JSON.stringify(nextItems));
-          setSnapshot({ session, items: nextItems });
-        },
-      });
+      const perform = () => {
+        if (!lease.isCurrent()) return;
+        if (session.guest) {
+          const latest = readGuestCart();
+          if (latest.revision !== currentSnapshot.revision) {
+            setSnapshot({ session, ...latest });
+            throw new Error(guestCartChanged);
+          }
+        }
+
+        return action({
+          isCurrent: lease.isCurrent,
+          request: { sessionToken: session.token, signal: lease.controller.signal },
+          publish: (nextItems) => {
+            if (!lease.isCurrent()) return;
+            const data = session.guest ? writeGuestCart(nextItems) : { items: nextItems };
+            setSnapshot({ session, ...data });
+          },
+        });
+      };
+      const onGuestBusy = () => { throw new Error('Giỏ hàng đang cập nhật ở tab khác. Vui lòng thử lại.'); };
+      return session.guest ? await withGuestCartLock(perform, onGuestBusy) : await perform();
     } finally {
       lease.busy = false;
       if (lease.isCurrent()) setPending(null);
@@ -106,9 +178,13 @@ export default function useShopCart(user, token) {
         : item;
     });
     if (session.guest) {
-      const nextItems = updateItems(readGuestCart());
-      localStorage.setItem(guestKey, JSON.stringify(nextItems));
-      setSnapshot({ session, items: nextItems });
+      void withGuestCartLock(() => {
+        if (lease.busy || lease.loading || !lease.isCurrent()) return;
+        const latest = readGuestCart();
+        const nextItems = updateItems(latest.items);
+        const data = JSON.stringify(nextItems) === latest.revision ? latest : writeGuestCart(nextItems);
+        setSnapshot({ session, ...data });
+      }).catch(error => console.warn('Không thể cập nhật giá trong giỏ hàng:', error));
     } else {
       setSnapshot(previous => previous?.session === session && !previous.error
         ? { ...previous, items: updateItems(previous.items) }

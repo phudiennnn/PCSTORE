@@ -189,10 +189,27 @@ function AdminEmptyState({ title, description, icon: Icon = Package }) {
 }
 
 export default function AdminPanel({ onClose, staffName = 'Nhân viên', currentUser, onUserUpdated, onLogout, catalogOnly = false, permissions = [], isAdministrator = false }) {
-  const [tab, setTab] = useState(catalogOnly ? 'products' : 'stats');
-  const [loading, setLoading] = useState(false);
+  const [selectedTab, setSelectedTab] = useState(catalogOnly ? 'products' : 'stats');
+  const visibleTabs = TABS.filter(item => {
+    if (catalogOnly && !['products', 'inventory', 'promotions', 'categories', 'orders', 'order-requests'].includes(item.id)) return false;
+    const moduleByTab = {
+      stats: 'reports', orders: 'orders', 'order-requests': 'orders', customers: 'customers',
+      products: 'catalog', categories: 'catalog', inventory: 'inventory', promotions: 'promotions',
+      users: 'employees', accounts: 'accounts', permissions: 'permissions', 'audit-logs': 'auditlogs',
+      settings: 'settings', backup: 'backup',
+    };
+    return isAdministrator || permissions.some(permission => permission.module === moduleByTab[item.id]
+      && permission.action === 'view'
+      && permission.isAllowed);
+  });
+  const activeTab = visibleTabs.find(item => item.id === selectedTab) ?? visibleTabs[0];
+  const tab = activeTab?.id ?? '';
+
+  const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState(null);
-  const reportRequestId = useRef(0);
+  const tabRequestId = useRef(0);
+  const currentView = useRef(null);
+  const [loadError, setLoadError] = useState('');
   const [users, setUsers] = useState([]);
   const [accounts, setAccounts] = useState([]);
   const [permissionRole, setPermissionRole] = useState('Staff');
@@ -213,6 +230,9 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
   const [products, setProducts] = useState([]);
   const [inventoryItems, setInventoryItems] = useState([]);
   const [inventoryAction, setInventoryAction] = useState(null);
+  const [inventorySaving, setInventorySaving] = useState(false);
+  const [inventoryFormError, setInventoryFormError] = useState('');
+  const inventorySaveInProgress = useRef(false);
   const [inventoryForm, setInventoryForm] = useState({
     quantity: '', unitCost: '', supplier: '', note: '', actualStock: '',
   });
@@ -231,6 +251,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
   const [orderSearch, setOrderSearch] = useState('');
   const [orderReviewNotes, setOrderReviewNotes] = useState({});
   const [reviewingRequestId, setReviewingRequestId] = useState(null);
+  const orderReviewInProgress = useRef(false);
   const [settings, setSettings] = useState([]);
   const [systemConfiguration, setSystemConfiguration] = useState({
     database: { host: '', port: 5432, database: '', username: '', password: '' },
@@ -284,251 +305,225 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
     return () => window.clearInterval(intervalId);
   }, []);
 
-  const loadTab = useCallback(async (t) => {
-    const requestId = t === 'stats' ? ++reportRequestId.current : null;
-    if (t !== 'stats') reportRequestId.current += 1;
-    if (t === 'stats' && statsFromDate && statsToDate && statsFromDate > statsToDate) {
+  const loadTab = useCallback(async (target, { background = false } = {}) => {
+    if (!target || target === 'customers') {
       setLoading(false);
-      setMsg('Ngày bắt đầu không được lớn hơn ngày kết thúc.');
+      setLoadError('');
       return;
     }
-    setLoading(true);
-    setMsg('');
-    try {
-      if (t === 'stats') {
-        const [statsData, categoryData] = await Promise.all([
-          adminService.getStats(statsFromDate, statsToDate, statsCategoryId === 'ALL' ? undefined : Number(statsCategoryId)),
-          adminService.getCategories(),
-        ]);
-        if (requestId !== reportRequestId.current) return;
-        setStats(statsData);
-        setCategories(categoryData);
-      }
-      if (t === 'accounts') setAccounts(await adminService.getAccounts());
-      if (t === 'permissions') setPermissionMatrix(await adminService.getRolePermissions(permissionRole));
-      if (t === 'backup') {
-        const backupData = await adminService.getBackups();
-        setBackups(backupData.items);
-      }
-      if (t === 'audit-logs') setAuditPageData(await adminService.getAuditLogs({
-        ...auditRequestFilters(auditFilters),
-        page: auditPage,
-        pageSize: 50,
-      }));
-      if (t === 'users') setUsers(await adminService.getUsers());
-      if (t === 'products') {
-        const [productData, categoryData, brandData] = await Promise.all([
-          adminService.getProducts(),
-          adminService.getCategories(),
-          adminService.getBrands()
-        ]);
-        setProducts(productData);
-        setCategories(categoryData);
-        setProductBrands(brandData.filter(brand => brand.isActive));
-      }
-      if (t === 'inventory') {
-        const [inventoryData, categoryData] = await Promise.all([
-          adminService.getInventory(),
-          adminService.getCategories(),
-        ]);
-        setInventoryItems(inventoryData);
-        setCategories(categoryData);
-      }
-      if (t === 'categories') {
-        const [categoryData, brandData] = await Promise.all([adminService.getCategories(), adminService.getBrands()]);
-        setCategories(categoryData);
-        setBrands(brandData);
-      }
-      if (t === 'orders') {
-        const [orderData, requestData] = await Promise.all([
-          orderService.getAllOrders(),
-          orderService.getOrderActionRequests(orderActionFilter),
-        ]);
-        setOrders(orderData);
-        setOrderActionRequests(requestData);
-      }
-      if (t === 'order-requests') setOrderActionRequests(await orderService.getOrderActionRequests(orderActionFilter));
-      if (t === 'promotions') {
-        const [productData, voucherData, categoryData, brandData] = await Promise.all([
-          adminService.getProducts(),
-          adminService.getVouchers(),
-          adminService.getCategories(),
-          adminService.getBrands()
-        ]);
-        setProducts(productData);
-        setVouchers(voucherData);
-        setCategories(categoryData);
-        setProductBrands(brandData.filter(brand => brand.isActive));
-      }
-      if (t === 'settings') {
-        const [legacySettings, configuration] = await Promise.all([
-          adminService.getSettings(),
-          adminService.getSystemConfiguration(),
-        ]);
-        setSettings(legacySettings);
-        setSystemConfigurationStatus(configuration);
-        setSystemConfiguration({
-          database: {
-            host: configuration.databaseHost,
-            port: configuration.databasePort,
-            database: configuration.databaseName,
-            username: configuration.databaseUsername,
-            password: '',
-          },
-          ai: {
-            apiKey: '',
-            model: configuration.aiModel,
-            temperature: configuration.aiTemperature,
-            maxTokens: configuration.aiMaxTokens,
-            ragTopK: configuration.ragTopK,
-            ragThreshold: configuration.ragThreshold,
-          },
-        });
-        setConfigurationHealth({ database: null, ai: null });
-      }
-    } catch (error) {
-      if (t === 'stats' && requestId !== reportRequestId.current) return;
-      setMsg(getApiErrorMessage(error, 'Không thể tải dữ liệu. Hãy làm mới hoặc thử lại.'));
+    const requestId = ++tabRequestId.current;
+    const isCurrent = () => requestId === tabRequestId.current;
+    const commit = update => { if (isCurrent()) update(); };
+
+    if (target === 'stats' && statsFromDate && statsToDate && statsFromDate > statsToDate) {
+      setLoading(false);
+      if (!background) setLoadError('Ngày bắt đầu không được lớn hơn ngày kết thúc.');
+      return;
     }
-    finally {
-      if (t !== 'stats' || requestId === reportRequestId.current) setLoading(false);
+    if (!background) {
+      setLoading(true);
+      setLoadError('');
+      setMsg('');
+    }
+
+    try {
+      switch (target) {
+        case 'stats': {
+          const [data, categoryData] = await Promise.all([
+            adminService.getStats(statsFromDate, statsToDate, statsCategoryId === 'ALL' ? undefined : Number(statsCategoryId)),
+            adminService.getCategories(),
+          ]);
+          commit(() => { setStats(data); setCategories(categoryData); });
+          break;
+        }
+        case 'accounts': {
+          const data = await adminService.getAccounts();
+          commit(() => setAccounts(data));
+          break;
+        }
+        case 'permissions': {
+          const data = await adminService.getRolePermissions(permissionRole);
+          commit(() => setPermissionMatrix(data));
+          break;
+        }
+        case 'backup': {
+          const data = await adminService.getBackups();
+          commit(() => setBackups(data.items));
+          break;
+        }
+        case 'audit-logs': {
+          const data = await adminService.getAuditLogs({ ...auditRequestFilters(auditFilters), page: auditPage, pageSize: 50 });
+          commit(() => setAuditPageData(data));
+          break;
+        }
+        case 'users': {
+          const data = await adminService.getUsers();
+          commit(() => setUsers(data));
+          break;
+        }
+        case 'products':
+        case 'promotions': {
+          const [productData, categoryData, brandData, voucherData] = await Promise.all([
+            adminService.getProducts(),
+            adminService.getCategories(),
+            adminService.getBrands(),
+            target === 'promotions' ? adminService.getVouchers() : undefined,
+          ]);
+          commit(() => {
+            setProducts(productData);
+            setCategories(categoryData);
+            setProductBrands(brandData.filter(brand => brand.isActive));
+            if (target === 'promotions') setVouchers(voucherData);
+          });
+          break;
+        }
+        case 'inventory': {
+          const [inventoryData, categoryData] = await Promise.all([adminService.getInventory(), adminService.getCategories()]);
+          commit(() => { setInventoryItems(inventoryData); setCategories(categoryData); });
+          break;
+        }
+        case 'categories': {
+          const [categoryData, brandData] = await Promise.all([adminService.getCategories(), adminService.getBrands()]);
+          commit(() => { setCategories(categoryData); setBrands(brandData); });
+          break;
+        }
+        case 'orders': {
+          const [orderData, requestData] = await Promise.all([
+            orderService.getAllOrders(),
+            orderService.getOrderActionRequests(orderActionFilter),
+          ]);
+          commit(() => { setOrders(orderData); setOrderActionRequests(requestData); });
+          break;
+        }
+        case 'order-requests': {
+          const data = await orderService.getOrderActionRequests(orderActionFilter);
+          commit(() => setOrderActionRequests(data));
+          break;
+        }
+        case 'settings': {
+          const [legacySettings, configuration] = await Promise.all([
+            adminService.getSettings(), adminService.getSystemConfiguration(),
+          ]);
+          commit(() => {
+            setSettings(legacySettings);
+            setSystemConfigurationStatus(configuration);
+            setSystemConfiguration({
+              database: {
+                host: configuration.databaseHost,
+                port: configuration.databasePort,
+                database: configuration.databaseName,
+                username: configuration.databaseUsername,
+                password: '',
+              },
+              ai: {
+                apiKey: '',
+                model: configuration.aiModel,
+                temperature: configuration.aiTemperature,
+                maxTokens: configuration.aiMaxTokens,
+                ragTopK: configuration.ragTopK,
+                ragThreshold: configuration.ragThreshold,
+              },
+            });
+            setConfigurationHealth({ database: null, ai: null });
+          });
+          break;
+        }
+      }
+      commit(() => setLoadError(''));
+    } catch (error) {
+      commit(() => {
+        if (target === 'audit-logs') setAuditPageData({ items: [], page: auditPage, pageSize: 50, totalCount: 0 });
+        if (target === 'orders' || target === 'order-requests') setOrderActionRequests([]);
+        setLoadError(getApiErrorMessage(error, 'Không thể tải dữ liệu. Hãy làm mới hoặc thử lại.'));
+      });
+    } finally {
+      commit(() => setLoading(false));
     }
   }, [auditFilters, auditPage, orderActionFilter, permissionRole, statsCategoryId, statsFromDate, statsToDate]);
 
-  useEffect(() => { const run = async () => { await loadTab(tab); }; run(); }, [tab, loadTab]);
+  useEffect(() => {
+    let active = true;
+    currentView.current = { tab, loadTab };
+    queueMicrotask(() => {
+      if (active) void loadTab(tab);
+    });
+    return () => {
+      active = false;
+      currentView.current = null;
+      tabRequestId.current += 1;
+    };
+  }, [tab, loadTab]);
 
   useEffect(() => {
-    if (tab === 'inventory') {
-      let active = true;
-      let connection;
-      const refreshInventory = async () => {
-        if (!active) return;
-        try {
-          setInventoryItems(await adminService.getInventory());
-        } catch {
-          if (active) setMsg('Không thể làm mới dữ liệu tồn kho theo thời gian thực.');
-        }
-      };
-      const connect = async () => {
-        try {
-          const connected = await orderService.connectToNewOrderNotifications(
-            undefined,
-            refreshInventory,
-            refreshInventory,
-            refreshInventory,
-          );
-          if (!active) {
-            await connected.stop();
-            return;
-          }
-          connection = connected;
-        } catch {
-          if (active) setMsg('Không kết nối được cập nhật tồn kho realtime. Hãy làm mới danh sách để kiểm tra thay đổi.');
-        }
-      };
-      void connect();
-      return () => {
-        active = false;
-        void connection?.stop();
-      };
-    }
-    if (tab === 'stats') {
-      let active = true;
-      let connection;
-      const refreshStats = async () => {
-        if (!active) return;
-        try {
-          const statsData = await adminService.getStats(
-            statsFromDate,
-            statsToDate,
-            statsCategoryId === 'ALL' ? undefined : Number(statsCategoryId),
-          );
-          if (active) setStats(statsData);
-        } catch {
-          // Keep current report state if background refresh fails
-        }
-      };
-      const connect = async () => {
-        try {
-          const connected = await orderService.connectToNewOrderNotifications(
-            refreshStats,
-            refreshStats,
-            refreshStats,
-            undefined,
-            refreshStats,
-          );
-          if (!active) {
-            await connected.stop();
-            return;
-          }
-          connection = connected;
-        } catch {
-          // Realtime updates are optional for reports
-        }
-      };
-      void connect();
-      return () => {
-        active = false;
-        void connection?.stop();
-      };
-    }
-    if (tab !== 'orders' && tab !== 'order-requests') return undefined;
+    if (!['inventory', 'stats', 'orders', 'order-requests'].includes(tab)) return undefined;
+
     let active = true;
     let connection;
+    const refresh = async message => {
+      if (!active) return;
+      if (message) setMsg(message);
+      await loadTab(tab, { background: true });
+    };
+    const refreshCurrent = () => refresh();
     const connect = async () => {
       try {
-        const connected = await orderService.connectToNewOrderNotifications(async () => {
-          if (!active) return;
-          setMsg('Có đơn hàng mới.');
-          try {
-            setOrders(await orderService.getAllOrders());
-          } catch {
-            setMsg('Có đơn hàng mới, nhưng không tải lại được danh sách.');
-          }
-        }, async () => {
-          if (!active) return;
-          setMsg('Đơn hàng đã được xác nhận; phiếu xuất đã chuyển cho bộ phận kho.');
-          try {
-            setOrders(await orderService.getAllOrders());
-          } catch {
-            setMsg('Đơn đã xác nhận nhưng không tải lại được danh sách.');
-          }
-        }, undefined, undefined, async () => {
-          if (!active) return;
-          setMsg('Có yêu cầu hủy/hoàn cần được xem xét.');
-          try {
-            setOrderActionRequests(await orderService.getOrderActionRequests(orderActionFilter));
-          } catch {
-            setMsg('Có yêu cầu mới nhưng không tải lại được danh sách.');
-          }
-        });
+        let handlers;
+        if (tab === 'inventory') {
+          handlers = [undefined, refreshCurrent, refreshCurrent, refreshCurrent];
+        } else if (tab === 'stats') {
+          handlers = [refreshCurrent, refreshCurrent, refreshCurrent, undefined, refreshCurrent];
+        } else {
+          handlers = [
+            tab === 'orders' ? () => refresh('Có đơn hàng mới.') : undefined,
+            tab === 'orders' ? () => refresh('Đơn hàng đã được xác nhận; phiếu xuất đã chuyển cho bộ phận kho.') : undefined,
+            tab === 'orders' ? refreshCurrent : undefined,
+            undefined,
+            () => refresh('Có yêu cầu hủy/hoàn cần được xem xét.'),
+          ];
+        }
+        const connected = await orderService.connectToNewOrderNotifications(...handlers);
         if (!active) {
           await connected.stop();
           return;
         }
         connection = connected;
       } catch {
-        if (active) setMsg('Không kết nối được thông báo đơn hàng realtime. Hãy làm mới danh sách để kiểm tra đơn mới.');
+        if (active && tab !== 'stats') setMsg('Không kết nối được cập nhật thời gian thực. Hãy làm mới danh sách để kiểm tra thay đổi.');
       }
     };
-    connect();
+    void connect();
     return () => {
       active = false;
-      connection?.stop();
+      if (connection) void connection.stop().catch(() => {});
     };
-  }, [tab, orderActionFilter, statsFromDate, statsToDate, statsCategoryId]);
+  }, [tab, loadTab]);
 
+  const refreshVisibleTab = async tabs => {
+    const view = currentView.current;
+    if (view && tabs.includes(view.tab)) await view.loadTab(view.tab, { background: true });
+  };
+
+  const changeTab = target => {
+    if (target === tab || !visibleTabs.some(item => item.id === target)) return;
+    tabRequestId.current += 1;
+    setLoading(target !== 'customers');
+    setLoadError('');
+    setMsg('');
+    setSelectedTab(target);
+  };
   const handleReviewOrderAction = async (actionRequest, approve) => {
+    if (orderReviewInProgress.current) return;
+    orderReviewInProgress.current = true;
     setReviewingRequestId(actionRequest.id);
     try {
       const note = orderReviewNotes[actionRequest.id]?.trim() || null;
       const result = await orderService.reviewOrderActionRequest(actionRequest.id, approve, note);
       setMsg(result.message);
-      setOrderActionRequests(await orderService.getOrderActionRequests(orderActionFilter));
-      if (tab === 'orders') setOrders(await orderService.getAllOrders(orderFilter === 'ALL' ? undefined : orderFilter));
+      await refreshVisibleTab(['orders', 'order-requests']);
     } catch (error) {
       setMsg(getApiErrorMessage(error, 'Không thể xử lý yêu cầu.'));
     } finally {
+      orderReviewInProgress.current = false;
       setReviewingRequestId(null);
     }
   };
@@ -855,6 +850,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
   };
 
   const openInventoryAction = (type, item) => {
+    setInventoryFormError('');
     setInventoryAction({ type, item });
     setInventoryForm({
       quantity: '',
@@ -867,27 +863,44 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
 
   const handleSaveInventoryAction = async event => {
     event.preventDefault();
-    if (!inventoryAction) return;
+    if (!inventoryAction || inventorySaveInProgress.current) return;
+
+    const { type, item } = inventoryAction;
+    const receive = type === 'receive';
+    const quantity = Number(inventoryForm.quantity);
+    const unitCost = inventoryForm.unitCost.trim() ? Number(inventoryForm.unitCost) : null;
+    const actualStock = Number(inventoryForm.actualStock);
+    const note = inventoryForm.note.trim();
+    if (receive && (!Number.isInteger(quantity) || quantity < 1 || quantity > 2_147_483_647
+      || (unitCost !== null && (!Number.isFinite(unitCost) || unitCost < 0)))) {
+      setInventoryFormError('Nhập số lượng nguyên dương và giá nhập hợp lệ.');
+      return;
+    }
+    if (!receive && (!inventoryForm.actualStock.trim() || !Number.isInteger(actualStock)
+      || actualStock < Number(item.heldQuantity ?? 0) || actualStock > 2_000_000_000 || !note)) {
+      setInventoryFormError('Nhập tồn thực tế hợp lệ, không thấp hơn hàng đang giữ, và ghi rõ lý do điều chỉnh.');
+      return;
+    }
+
+    inventorySaveInProgress.current = true;
+    setInventorySaving(true);
+    setInventoryFormError('');
     try {
-      if (inventoryAction.type === 'receive') {
-        await adminService.receiveInventory(inventoryAction.item.id, {
-          quantity: Number(inventoryForm.quantity),
-          unitCost: inventoryForm.unitCost === '' ? null : Number(inventoryForm.unitCost),
-          supplier: inventoryForm.supplier.trim() || null,
-          note: inventoryForm.note.trim() || null,
+      if (receive) {
+        await adminService.receiveInventory(item.id, {
+          quantity, unitCost, supplier: inventoryForm.supplier.trim() || null, note: note || null,
         });
-        setMsg(`Đã nhập thêm hàng cho ${inventoryAction.item.sku}.`);
       } else {
-        await adminService.adjustInventory(inventoryAction.item.id, {
-          actualStock: Number(inventoryForm.actualStock),
-          note: inventoryForm.note.trim(),
-        });
-        setMsg(`Đã điều chỉnh tồn kho ${inventoryAction.item.sku}.`);
+        await adminService.adjustInventory(item.id, { actualStock, note });
       }
       setInventoryAction(null);
-      setInventoryItems(await adminService.getInventory());
+      setMsg(receive ? `Đã nhập thêm hàng cho ${item.sku}.` : `Đã điều chỉnh tồn kho ${item.sku}.`);
+      await refreshVisibleTab(['inventory']);
     } catch (error) {
-      setMsg(getApiErrorMessage(error, 'Không thể cập nhật tồn kho.'));
+      setInventoryFormError(getApiErrorMessage(error, 'Không thể cập nhật tồn kho.'));
+    } finally {
+      inventorySaveInProgress.current = false;
+      setInventorySaving(false);
     }
   };
 
@@ -895,8 +908,8 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
     const threshold = Number(inventoryThresholds[item.id] ?? item.lowStockThreshold);
     try {
       await adminService.updateLowStockThreshold(item.id, threshold);
-      setInventoryItems(await adminService.getInventory());
       setMsg(`Đã cập nhật ngưỡng cảnh báo ${item.sku}.`);
+      await refreshVisibleTab(['inventory']);
     } catch (error) {
       setMsg(getApiErrorMessage(error, 'Không thể cập nhật ngưỡng cảnh báo tồn kho.'));
     }
@@ -926,6 +939,10 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
           note: orderNotes[id],
           changedByName: staffName
         });
+        if (result.simulated) {
+          setMsg(result.message);
+          return;
+        }
         updated = true;
         setOrders(current => current.filter(order => order.id !== id));
         setMsg(result.emailWarning
@@ -935,13 +952,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
         setMsg(getApiErrorMessage(error, 'Không thể cập nhật trạng thái đơn hàng.'));
       }
     }
-    if (updated) {
-      try {
-        setOrders(await orderService.getAllOrders());
-      } catch (error) {
-        setMsg(`Trạng thái đã cập nhật, nhưng danh sách chưa thể làm mới: ${getApiErrorMessage(error, 'lỗi tải dữ liệu')}`);
-      }
-    }
+    if (updated) await refreshVisibleTab(['orders']);
   };
 
   const handleUpdateRole = async (id, role) => {
@@ -1306,10 +1317,8 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
 
     setBackupAction('restore');
     try {
-      const result = await adminService.restoreBackup(restoreTarget.id);
-      const backupData = await adminService.getBackups();
-      setBackups(backupData.items);
-      setMsg(result.message);
+      await adminService.restoreBackup(restoreTarget.id);
+      onLogout();
       setRestoreDialogOpen(false);
       setRestoreConfirmation('');
       setRestoreTarget(null);
@@ -1339,19 +1348,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
       ? 'border-rose-800 bg-rose-950/30 text-rose-200'
       : 'border-cyan-950 bg-[#111a2e] text-slate-400';
 
-  const visibleTabs = TABS.filter(item => {
-    if (catalogOnly && !['products', 'inventory', 'promotions', 'categories', 'orders', 'order-requests'].includes(item.id)) return false;
-    const moduleByTab = {
-      stats: 'reports', orders: 'orders', 'order-requests': 'orders', customers: 'customers',
-      products: 'catalog', categories: 'catalog', inventory: 'inventory', promotions: 'promotions',
-      users: 'employees', accounts: 'accounts', permissions: 'permissions', 'audit-logs': 'auditlogs',
-      settings: 'settings', backup: 'backup',
-    };
-    return isAdministrator || permissions.some(permission => permission.module === moduleByTab[item.id]
-      && permission.action === 'view'
-      && permission.isAllowed);
-  });
-  const activeTab = TABS.find(item => item.id === tab) ?? TABS[0];
   const latestRestorableBackup = backups.find(backup => !backup.isSafetyBackup);
 
   return (
@@ -1367,10 +1363,10 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
       onClose={onClose}
       tabs={visibleTabs}
       tab={tab}
-      activeLabel={activeTab.label}
-      onTabChange={setTab}
+      activeLabel={activeTab?.label ?? 'Không có mục quản trị khả dụng'}
+      onTabChange={changeTab}
       onReload={() => loadTab(tab)}
-      loading={loading}
+      loading={Boolean(tab) && loading}
       overlays={documentOrder && (
         <OrderDocumentPreview
           orderId={documentOrder.orderId}
@@ -1380,9 +1376,11 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
         />
       )}
     >
-            {msg && <div role="status" className="mb-4 flex items-start justify-between gap-3 rounded-2xl border border-blue-100 bg-blue-50 px-4 py-3 text-xs font-medium text-blue-800 shadow-sm"><span>{msg}</span><button type="button" onClick={() => setMsg('')} aria-label="Đóng thông báo" className="shrink-0 text-blue-500 hover:text-blue-800"><X className="h-4 w-4" /></button></div>}
+            {(loadError || msg) && <div role="status" className="mb-4 flex items-start justify-between gap-3 rounded-2xl border border-brand-100 bg-brand-50 px-4 py-3 text-xs font-medium text-brand-800 shadow-sm"><span>{loadError || msg}</span><button type="button" onClick={() => { setLoadError(''); setMsg(''); }} aria-label="Đóng thông báo" className="shrink-0 text-brand-500 hover:text-brand-800"><X className="h-4 w-4" /></button></div>}
 
-            {loading ? (
+            {!tab ? (
+              <AdminEmptyState title="Không có mục quản trị khả dụng" description="Tài khoản chưa có quyền xem các mục trong khu vực này." />
+            ) : loading ? (
               <div className="py-12 text-center"><Loader2 className="w-6 h-6 animate-spin mx-auto text-cyan-400" /></div>
             ) : (
               <>
@@ -1460,10 +1458,10 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                             <textarea id={`order-request-note-${actionRequest.id}`} rows={2} maxLength={500} value={orderReviewNotes[actionRequest.id] || ''} onChange={event => setOrderReviewNotes(current => ({ ...current, [actionRequest.id]: event.target.value }))} className="w-full rounded border border-cyan-950 bg-[#0c1424] px-3 py-2 text-xs text-white" />
                           </label>
                           <div className="flex flex-wrap gap-2">
-                            <button type="button" disabled={reviewingRequestId === actionRequest.id} onClick={() => handleReviewOrderAction(actionRequest, true)} className="rounded bg-emerald-800 px-3 py-2 text-[10px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50">
+                            <button type="button" disabled={reviewingRequestId !== null} onClick={() => handleReviewOrderAction(actionRequest, true)} className="rounded bg-emerald-800 px-3 py-2 text-[10px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50">
                               {reviewingRequestId === actionRequest.id ? 'Đang xử lý...' : 'Phê duyệt'}
                             </button>
-                            <button type="button" disabled={reviewingRequestId === actionRequest.id} onClick={() => handleReviewOrderAction(actionRequest, false)} className="rounded bg-rose-950 px-3 py-2 text-[10px] font-bold text-rose-200 hover:bg-rose-900 disabled:opacity-50">Từ chối</button>
+                            <button type="button" disabled={reviewingRequestId !== null} onClick={() => handleReviewOrderAction(actionRequest, false)} className="rounded bg-rose-950 px-3 py-2 text-[10px] font-bold text-rose-200 hover:bg-rose-900 disabled:opacity-50">Từ chối</button>
                           </div>
                         </>
                       )}
@@ -1483,7 +1481,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                       {Object.entries(ORDER_STATUS_LABELS).map(([status, label]) => <option key={status} value={status}>{label}</option>)}
                     </select>
                   </div>
-                  <button type="button" onClick={() => setTab('order-requests')} className="flex w-full items-center justify-between rounded-xl border border-amber-900 bg-amber-950/30 p-3 text-left text-amber-200">
+                  <button type="button" onClick={() => changeTab('order-requests')} className="flex w-full items-center justify-between rounded-xl border border-amber-900 bg-amber-950/30 p-3 text-left text-amber-200">
                     <span className="flex items-center gap-2"><ClipboardList className="h-4 w-4" /> Yêu cầu hủy/hoàn chờ duyệt</span>
                     <strong>{orderActionRequests.filter(request => request.status === 'Pending').length}</strong>
                   </button>
@@ -1828,7 +1826,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                             <h3 className="font-black text-cyan-300">{inventoryAction.type === 'receive' ? 'Nhập hàng vào kho' : 'Điều chỉnh theo kiểm kê'}</h3>
                             <p className="mt-1 text-[11px] text-slate-400">{inventoryAction.item.name} · {inventoryAction.item.sku}</p>
                           </div>
-                          <button type="button" onClick={() => setInventoryAction(null)} aria-label="Đóng" className="rounded p-1 text-slate-400 hover:bg-slate-800"><X className="h-4 w-4" /></button>
+                          <button type="button" onClick={() => setInventoryAction(null)} disabled={inventorySaving} aria-label="Đóng" className="rounded p-1 text-slate-400 hover:bg-slate-800"><X className="h-4 w-4" /></button>
                         </div>
 
                         {inventoryAction.type === 'receive' ? (
@@ -1851,9 +1849,10 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                         <label className="block space-y-1 text-[11px] text-slate-300">{inventoryAction.type === 'receive' ? 'Ghi chú / lý do nhập' : 'Lý do điều chỉnh'}
                           <textarea maxLength="500" required={inventoryAction.type === 'adjust'} value={inventoryForm.note} onChange={event => setInventoryForm(form => ({ ...form, note: event.target.value }))} rows="3" className="w-full rounded border border-cyan-950 bg-[#111a2e] px-3 py-2 text-sm" />
                         </label>
+                        {inventoryFormError && <p role="alert" className="text-xs text-rose-300">{inventoryFormError}</p>}
                         <div className="flex justify-end gap-2">
-                          <button type="button" onClick={() => setInventoryAction(null)} className="rounded border border-cyan-950 px-4 py-2 text-slate-300">Hủy</button>
-                          <button type="submit" className="rounded bg-cyan-400 px-4 py-2 font-bold text-slate-950">{inventoryAction.type === 'receive' ? 'Xác nhận nhập kho' : 'Xác nhận điều chỉnh'}</button>
+                          <button type="button" onClick={() => setInventoryAction(null)} disabled={inventorySaving} className="rounded border border-cyan-950 px-4 py-2 text-slate-300 disabled:opacity-50">Hủy</button>
+                          <button type="submit" disabled={inventorySaving} className="rounded bg-cyan-400 px-4 py-2 font-bold text-slate-950 disabled:opacity-50">{inventorySaving ? 'Đang lưu...' : inventoryAction.type === 'receive' ? 'Xác nhận nhập kho' : 'Xác nhận điều chỉnh'}</button>
                         </div>
                       </form>
                     </div>
@@ -1880,7 +1879,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                               </p>
                             )}
                           </div>
-                          <button type="button" onClick={() => { handleEditProduct(product); setTab('products'); }} className="flex items-center gap-1.5 rounded border border-cyan-900 px-3 py-2 text-cyan-300"><Pencil className="h-3.5 w-3.5" />Sửa giá</button>
+                          <button type="button" onClick={() => { handleEditProduct(product); changeTab('products'); }} className="flex items-center gap-1.5 rounded border border-cyan-900 px-3 py-2 text-cyan-300"><Pencil className="h-3.5 w-3.5" />Sửa giá</button>
                         </div>
                       ))}
                     </div>
@@ -2260,12 +2259,12 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                 </section>
               )}
 
-              {tab === 'permissions' && permissionMatrix && (
+              {tab === 'permissions' && (
                 <section className="space-y-4">
                   <header className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
                     <h3 className="font-bold text-slate-800">Cấu hình phân quyền vai trò</h3>
                     <p className="mt-1 text-xs text-slate-500">
-                      {permissionMatrix.isProtected
+                      {permissionMatrix?.isProtected
                         ? 'Admin có toàn bộ quyền hệ thống. Các quyền cốt lõi này được bảo vệ và chỉ xem.'
                         : 'Thay đổi có hiệu lực ngay cho các yêu cầu API tiếp theo.'}
                     </p>
@@ -2273,7 +2272,13 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                   <label className="block max-w-sm text-xs font-medium text-slate-600">Vai trò cần cấu hình
                     <select
                       value={permissionRole}
-                      onChange={event => setPermissionRole(event.target.value)}
+                      disabled={permissionSaving}
+                      onChange={event => {
+                        tabRequestId.current += 1;
+                        setPermissionMatrix(null);
+                        setLoading(true);
+                        setPermissionRole(event.target.value);
+                      }}
                       className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
                     >
                       <option value="Customer">Khách hàng</option>
@@ -2282,6 +2287,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                       <option value="Admin">Admin</option>
                     </select>
                   </label>
+                  {permissionMatrix?.role === permissionRole && <>
                   <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
                     <table className="w-full min-w-[720px] text-left">
                       <thead className="bg-slate-100 text-[10px] text-slate-600">
@@ -2302,14 +2308,14 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                                     aria-label={`${action.label}: ${module.label}`}
                                     type="checkbox"
                                     checked={Boolean(grant?.isAllowed)}
-                                    disabled={permissionMatrix.isProtected}
+                                    disabled={permissionSaving || permissionMatrix.isProtected}
                                     onChange={event => setPermissionMatrix(current => ({
                                       ...current,
                                       permissions: current.permissions.map(item => item.module === module.key && item.action === action.key
                                         ? { ...item, isAllowed: event.target.checked }
                                         : item),
                                     }))}
-                                    className="h-4 w-4 accent-blue-600"
+                                    className="h-4 w-4 accent-brand-600"
                                   />
                                 </td>
                               );
@@ -2336,11 +2342,12 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                         setPermissionSaving(false);
                       }
                     }}
-                    className="flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-50"
+                    className="flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2 font-bold text-white shadow-sm transition hover:bg-brand-700 disabled:opacity-50"
                   >
                     {permissionSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                     Lưu phân quyền
                   </button>
+                  </>}
                 </section>
               )}
 
@@ -2696,8 +2703,8 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                   </header>
 
                   <div className="grid gap-3 sm:grid-cols-2">
-                    <article className="rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-white p-4 shadow-sm">
-                      <div className="flex items-center gap-2 text-blue-700">
+                    <article className="rounded-2xl border border-brand-100 bg-gradient-to-br from-brand-50 to-white p-4 shadow-sm">
+                      <div className="flex items-center gap-2 text-brand-700">
                         <Database className="h-4 w-4" />
                         <h4 className="font-bold">Tạo bản sao lưu</h4>
                       </div>
@@ -2706,7 +2713,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                         type="button"
                         onClick={handleBackup}
                         disabled={Boolean(backupAction)}
-                        className="mt-4 flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-50"
+                        className="mt-4 flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-brand-700 disabled:opacity-50"
                       >
                         {backupAction === 'create' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                         {backupAction === 'create' ? 'Đang sao lưu...' : 'Sao lưu dữ liệu ngay'}
@@ -2779,7 +2786,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           <h3 id="restore-backup-title" className="mt-1 text-lg font-black text-slate-900">Phục hồi bản sao lưu gần nhất?</h3>
                           <p className="mt-2 text-xs leading-relaxed text-slate-600">
                             Toàn bộ dữ liệu hiện tại sẽ được thay thế bằng {restoreTarget?.isSafetyBackup ? 'bản an toàn' : 'bản sao lưu'} lúc {restoreTarget ? new Date(restoreTarget.createdAtUtc).toLocaleString('vi-VN') : ''}.
-                            Hệ thống sẽ tự tạo bản sao an toàn của dữ liệu hiện tại trước khi phục hồi.
+                            Hệ thống sẽ tạo bản sao an toàn trước khi phục hồi. Sau đó mọi tài khoản, kể cả quản trị viên, cần đăng nhập lại.
                           </p>
                         </div>
                         <label className="block text-xs font-semibold text-slate-700">

@@ -209,11 +209,16 @@ public sealed class DatabaseBackupService
             backupPath,
         ], cancellationToken);
 
-        // A backup predating the cart feature must be usable without restarting the API.
+        // Rebuild missing schema and invalidate credentials that a historical snapshot could revive.
         await using var connection = new NpgsqlConnection(_connectionProvider.ConnectionString);
         await connection.OpenAsync(cancellationToken);
         var keySchema = _connectionProvider.IsManaged ? "\n" + HostedDataProtectionContext.CreateTableSql : string.Empty;
-        await using var migration = new NpgsqlCommand(CustomerCartMigration.Sql + "\n" + DeliveryConfirmationMigration.Sql + keySchema, connection);
+        const string invalidateSessions = """
+            UPDATE "Users" SET "SessionVersion" = gen_random_uuid(),
+                "PasswordResetTokenHash" = NULL, "PasswordResetExpiresAt" = NULL, "PasswordResetRequestedAt" = NULL;
+            """;
+        await using var migration = new NpgsqlCommand(string.Join("\n", CustomerCartMigration.Sql,
+            DeliveryConfirmationMigration.Sql, keySchema, AccountSessions.Schema, invalidateSessions), connection);
         await migration.ExecuteNonQueryAsync(cancellationToken);
     }
 

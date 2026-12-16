@@ -6,7 +6,7 @@
 .admin-workspace main [class~="bg-cyan-950"],
 .admin-workspace main [class~="bg-indigo-950"],
 .admin-workspace main [class~="bg-slate-800"] {
-  background-color: #eff6ff;
+  background-color: var(--color-brand-50);
 }
 
 .admin-workspace main [class~="bg-amber-950"],
@@ -39,7 +39,7 @@
 .admin-workspace main [class~="text-cyan-200"],
 .admin-workspace main [class~="text-cyan-300"],
 .admin-workspace main [class~="text-cyan-400"] {
-  color: #1d4ed8;
+  color: var(--color-brand-700);
 }
 
 .admin-workspace main [class~="text-slate-100"],
@@ -76,7 +76,7 @@
 }
 
 .admin-workspace main [class~="bg-cyan-400"] {
-  background-color: #2563eb;
+  background-color: var(--color-brand-600);
   color: #fff;
 }
 

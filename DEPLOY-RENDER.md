@@ -25,16 +25,22 @@ Nếu cần tài khoản nội bộ ngay trên bản triển khai, thêm các c�
 
 Các tài khoản chỉ được khởi tạo khi email chưa tồn tại. Khi các tài khoản đã được tạo, quản lý mật khẩu trong ứng dụng và có thể gỡ các biến mật khẩu khởi tạo khỏi Render.
 
+## Trước khi triển khai
+
+1. Build và lint frontend trong `PCStore.Web`: `npm ci`, `npm run lint`, `npm run build`. Dùng Node 22 theo Dockerfile. Chạy `dotnet build PCSTORE.slnx` với .NET 10.
+2. Chạy `pwsh -File .\tests\Invoke-IsolatedApiTests.ps1` trên Windows có PowerShell 7, Node, .NET 10 và công cụ PostgreSQL. Bộ test khởi tạo PostgreSQL và hai API trên localhost, dùng tài khoản và đơn mẫu, không gửi mail hoặc gọi Render; cache NuGet phải sẵn có. Nếu khác thư mục cài mặc định, truyền `-PgBin` và `-NuGetCache`.
+3. Chạy thử trên dịch vụ staging với cơ sở dữ liệu, biến bí mật và email thử riêng. Kiểm tra luồng đăng ký, giỏ hàng, đơn COD, xác nhận và hủy, quản lý kho, đối soát, báo cáo và Gemini. Không dùng tài khoản khách thật hay tạo đơn thử trên production.
+4. Sao lưu cơ sở dữ liệu bằng phương án phù hợp, giữ bản sao ngoài Web Service và xác minh có thể phục hồi sang một cơ sở dữ liệu thử riêng. Kiểm tra phiên bản `pg_dump` tương thích với PostgreSQL nếu nâng phiên bản dữ liệu. Chỉ sau đó mới triển khai.
+
 ## Kiểm tra sau khi triển khai
 
-1. Mở URL `onrender.com` của dịch vụ. `/healthz` trả `200` và danh mục hiển thị sản phẩm cùng hình ảnh.
-2. Đăng nhập Admin bằng thông tin khởi tạo, kiểm tra khu vực **Làm việc**. Nếu đã tạo tài khoản Staff và Quản lý, kiểm tra thêm các quyền giao nhận và đối soát COD.
-3. Kiểm tra giỏ hàng, đặt COD thử và chatbox Gemini trước khi mời người dùng.
+- Xác nhận đúng bản triển khai trong Render Dashboard. `/healthz` trả `200` khi mở được kết nối cơ sở dữ liệu; nếu không, trả `503`. Kiểm tra thêm danh mục, thông tin sản phẩm và ảnh bằng thao tác đọc. Probe không đánh giá dịch vụ email hoặc Gemini.
+- Nếu bản mới không sẵn sàng, kiểm tra log khởi động và cấu hình `DATABASE_URL`. Các bản ứng dụng có khóa khởi động này sẽ lần lượt cập nhật schema và dữ liệu mẫu. Khóa không thay thế thử nghiệm với dữ liệu cũ, không bảo đảm schema tương thích khi quay lại phiên bản trước và không điều phối bản cũ chưa có khóa.
+- Nếu cần quay lại phiên bản trước, kiểm tra tương thích database trước khi rollback mã. Không dùng chức năng phục hồi bản sao trên production như một bước kiểm tra thường lệ.
 
-## Giới hạn của cấu hình miễn phí
+## Gói Free chỉ dùng để chạy thử
 
-Blueprint mặc định dùng gói Free để chạy thử. PostgreSQL Free hết hạn sau 30 ngày. Hệ thống tệp của Web Service Free là tạm thời, gồm cả file sao lưu tạo trên máy chủ. Các khóa bảo vệ phiên đăng nhập được lưu trong PostgreSQL để dùng lại sau khi dịch vụ khởi động lại.
+Không dùng Blueprint Free mặc định cho dữ liệu hoặc đơn hàng thật. Render PostgreSQL Free hết hạn sau 30 ngày; lưu trữ của Web Service có thể mất khi dịch vụ khởi động lại, gồm cả file sao lưu lưu trong máy chủ. Các khóa bảo vệ phiên đăng nhập lưu trong PostgreSQL, không phụ thuộc vào file tạm của Web Service.
 
-Web Service Free chặn SMTP qua cổng 25, 465 và 587. Nếu cần email đặt hàng, tạo tài khoản hoặc đặt lại mật khẩu, cấu hình nhà cung cấp SMTP và cổng được hỗ trợ bằng các biến `Email__SmtpHost`, `Email__SmtpPort`, `Email__SmtpUsername`, `Email__SmtpPassword` và `Email__FromAddress`.
-
+Trước khi đón người dùng thật, chọn gói cơ sở dữ liệu và dịch vụ phù hợp, chuẩn bị phục hồi ngoài Web Service, kiểm tra kênh gửi email thực tế và thiết lập cảnh báo theo dõi lỗi. Web Service Free chặn SMTP qua cổng 25, 465 và 587. Chỉ dùng máy chủ và cổng được hỗ trợ, cấu hình bí mật bằng `Email__SmtpHost`, `Email__SmtpPort`, `Email__SmtpUsername`, `Email__SmtpPassword` và `Email__FromAddress` trong Render Dashboard. Đơn COD có thể được ghi nhận khi chưa gửi được email; xác minh riêng việc gửi mail và luồng đặt lại mật khẩu trong staging.
 [Blueprint YAML](https://render.com/docs/blueprint-spec) · [Render PostgreSQL](https://render.com/docs/postgresql-creating-connecting) · [Giới hạn gói Free](https://render.com/docs/free)

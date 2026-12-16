@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ClipboardList, Loader2, Search, UserRound } from 'lucide-react';
 import { getApiErrorMessage, staffService } from '../services/api';
 
@@ -19,13 +19,27 @@ export default function CustomerLookup() {
   const [loading, setLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState('');
+  const [searchedTerm, setSearchedTerm] = useState('');
+  const searchRequest = useRef(0);
+  const detailRequest = useRef(0);
+
+  useEffect(() => () => {
+    searchRequest.current += 1;
+    detailRequest.current += 1;
+  }, []);
 
   const handleSearch = async (event) => {
     event.preventDefault();
+    const request = ++searchRequest.current;
+    detailRequest.current += 1;
+    setDetailLoading(false);
     setError('');
+    setCustomers([]);
     setCustomerHistory(null);
     const term = search.trim();
+    setSearchedTerm(term);
     if (term.length < 2) {
+      setLoading(false);
       setCustomers([]);
       setError('Nhập ít nhất 2 ký tự để tìm; tìm số điện thoại cần ít nhất 4 số cuối.');
       return;
@@ -33,25 +47,31 @@ export default function CustomerLookup() {
 
     setLoading(true);
     try {
-      setCustomers(await staffService.searchCustomers(term));
+      const results = await staffService.searchCustomers(term);
+      if (request === searchRequest.current) setCustomers(results);
     } catch (searchError) {
+      if (request !== searchRequest.current) return;
       setError(getApiErrorMessage(searchError, 'Không thể tra cứu khách hàng.'));
       setCustomers([]);
     } finally {
-      setLoading(false);
+      if (request === searchRequest.current) setLoading(false);
     }
   };
 
   const handleSelectCustomer = async (customerId) => {
+    const request = ++detailRequest.current;
+    setCustomerHistory(null);
     setDetailLoading(true);
     setError('');
     try {
-      setCustomerHistory(await staffService.getCustomerHistory(customerId));
+      const history = await staffService.getCustomerHistory(customerId);
+      if (request === detailRequest.current) setCustomerHistory(history);
     } catch (detailError) {
+      if (request !== detailRequest.current) return;
       setError(getApiErrorMessage(detailError, 'Không thể tải lịch sử khách hàng.'));
       setCustomerHistory(null);
     } finally {
-      setDetailLoading(false);
+      if (request === detailRequest.current) setDetailLoading(false);
     }
   };
 
@@ -93,7 +113,7 @@ export default function CustomerLookup() {
           ))}
         </div>
       )}
-      {!loading && search.trim().length >= 2 && customers.length === 0 && !error && (
+      {!loading && searchedTerm && customers.length === 0 && !error && (
         <p className="py-5 text-center text-xs text-slate-500">Không tìm thấy khách hàng phù hợp.</p>
       )}
 

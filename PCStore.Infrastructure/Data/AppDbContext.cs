@@ -44,6 +44,8 @@ public class AppDbContext : DbContext
         {
             b.HasKey(u => u.Id);
             b.HasIndex(u => u.Email).IsUnique();
+            b.Property(u => u.PasswordResetTokenHash).IsConcurrencyToken();
+            b.Property(u => u.SessionVersion).IsConcurrencyToken();
             b.Property(u => u.Email).IsRequired().HasMaxLength(150);
             b.Property(u => u.FullName).IsRequired().HasMaxLength(100);
             b.Property(u => u.Role).HasConversion<string>();

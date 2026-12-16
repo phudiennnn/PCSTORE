@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { Loader2, Printer, X } from 'lucide-react';
 import { orderService, getApiErrorMessage } from '../services/api';
@@ -17,11 +17,14 @@ export default function OrderDocumentPreview({ orderId, documentType, staffName,
   const [loading, setLoading] = useState(true);
   const [printing, setPrinting] = useState(false);
   const [error, setError] = useState('');
+  const documentSession = useRef(null);
 
   useEffect(() => {
-    let active = true;
+    const session = { printing: false };
+    documentSession.current = session;
     const loadOrder = async () => {
       setLoading(true);
+      setPrinting(false);
       setError('');
       try {
         const data = await orderService.getOrderById(orderId);
@@ -32,33 +35,36 @@ export default function OrderDocumentPreview({ orderId, documentType, staffName,
           margin: 1,
           width: 160,
         });
-        if (active) {
+        if (documentSession.current === session) {
           setOrder(data);
           setQrCode(image);
         }
       } catch (loadError) {
-        if (active) setError(getApiErrorMessage(loadError, 'Không thể tải dữ liệu chứng từ.'));
+        if (documentSession.current === session) setError(getApiErrorMessage(loadError, 'Không thể tải dữ liệu chứng từ.'));
       } finally {
-        if (active) setLoading(false);
+        if (documentSession.current === session) setLoading(false);
       }
     };
     void loadOrder();
     return () => {
-      active = false;
+      if (documentSession.current === session) documentSession.current = null;
     };
-  }, [orderId]);
+  }, [orderId, documentType]);
 
   const handlePrint = async () => {
-    if (!order) return;
+    const session = documentSession.current;
+    if (!order || order.id !== orderId || !session || session.printing) return;
+    session.printing = true;
     setPrinting(true);
     setError('');
     try {
       await orderService.recordDocumentPrint(order.id, documentType, staffName);
-      window.print();
+      if (documentSession.current === session) window.print();
     } catch (printError) {
-      setError(getApiErrorMessage(printError, 'Không thể ghi nhận yêu cầu in chứng từ.'));
+      if (documentSession.current === session) setError(getApiErrorMessage(printError, 'Không thể ghi nhận yêu cầu in chứng từ.'));
     } finally {
-      setPrinting(false);
+      session.printing = false;
+      if (documentSession.current === session) setPrinting(false);
     }
   };
 
@@ -91,12 +97,12 @@ export default function OrderDocumentPreview({ orderId, documentType, staffName,
               type="button"
               onClick={handlePrint}
               disabled={loading || printing || !order}
-              className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:cursor-wait disabled:opacity-50"
+              className="flex items-center gap-1.5 rounded-lg bg-brand-600 px-3 py-2 text-xs font-bold text-white hover:bg-brand-700 disabled:cursor-wait disabled:opacity-50"
             >
               {printing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Printer className="h-4 w-4" />}
               {printing ? 'Đang ghi nhận...' : 'In / Lưu PDF'}
             </button>
-            <button type="button" onClick={onClose} aria-label="Đóng xem trước" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100">
+            <button type="button" onClick={() => { documentSession.current = null; onClose(); }} aria-label="Đóng xem trước" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100">
               <X className="h-4 w-4" />
             </button>
           </div>
