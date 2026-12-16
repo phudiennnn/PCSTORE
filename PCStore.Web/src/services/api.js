@@ -1,7 +1,9 @@
 import axios from 'axios';
 import { HubConnectionBuilder, LogLevel } from '@microsoft/signalr';
+import { withProductImages } from './catalogImages';
 
-const API_BASE_URL = 'http://127.0.0.1:5170/api';
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '')
+    || (import.meta.env.DEV ? 'http://127.0.0.1:5170/api' : '/api');
 
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
@@ -9,32 +11,9 @@ const apiClient = axios.create({
   timeout: 30000,
 });
 
-let adminCsrfToken = '';
-let adminCsrfHeaderName = 'X-CSRF-Token';
-let adminCsrfRequest = null;
-
-const needsAdminCsrf = config => {
-    const method = (config.method || 'get').toLowerCase();
-    const url = config.url || '';
-    return method !== 'get' && (url.includes('/admin/faqs') || url.includes('/admin/ai-settings'));
-};
-
-export const ensureAdminCsrfToken = async () => {
-    if (adminCsrfToken) return adminCsrfToken;
-    if (!adminCsrfRequest) {
-        adminCsrfRequest = apiClient.get('/admin/csrf-token').then(response => {
-            adminCsrfToken = response.data.token || '';
-            adminCsrfHeaderName = response.data.headerName || 'X-CSRF-Token';
-            return adminCsrfToken;
-        }).finally(() => { adminCsrfRequest = null; });
-    }
-    return adminCsrfRequest;
-};
-
-apiClient.interceptors.request.use(async config => {
-    const accessToken = localStorage.getItem('pcstore_access_token');
+apiClient.interceptors.request.use(config => {
+    const accessToken = config.sessionToken === undefined ? localStorage.getItem('pcstore_access_token') : config.sessionToken;
     if (accessToken) config.headers.Authorization = `Bearer ${accessToken}`;
-    if (needsAdminCsrf(config)) config.headers[adminCsrfHeaderName] = await ensureAdminCsrfToken();
     return config;
 });
 
@@ -57,7 +36,7 @@ export const getApiErrorMessage = (error, fallback) => {
 export const authService = {
     register: async (userData) => (await apiClient.post('/auth/register', userData)).data,
     login: async (credentials) => (await apiClient.post('/auth/login', credentials)).data,
-    logout: async () => (await apiClient.post('/auth/logout')).data,
+    logout: async (sessionToken) => (await apiClient.post('/auth/logout', null, { sessionToken })).data,
     requestPasswordReset: async (data) => (await apiClient.post('/auth/password-reset/request', data)).data,
     resetPassword: async (data) => (await apiClient.post('/auth/password-reset/confirm', data)).data,
     getPermissions: async () => (await apiClient.get('/auth/permissions')).data,
@@ -75,23 +54,31 @@ export const productService = {
         if (minPrice !== undefined && minPrice !== '') params.minPrice = minPrice;
         if (maxPrice !== undefined && maxPrice !== '') params.maxPrice = maxPrice;
         if (sortBy) params.sortBy = sortBy;
-        return (await apiClient.get('/products', { params })).data;
+        return (await apiClient.get('/products', { params })).data.map(withProductImages);
     },
     getCategories: async () => (await apiClient.get('/products/categories')).data,
     getBrands: async () => (await apiClient.get('/products/brands')).data,
-    getProductById: async (id) => (await apiClient.get(`/products/${id}`)).data,
-    compareProducts: async (ids) => (await apiClient.get('/products/compare', { params: { ids: ids.join(',') } })).data,
+    getProductById: async (id) => withProductImages((await apiClient.get(`/products/${id}`)).data),
+    compareProducts: async (ids) => (await apiClient.get('/products/compare', { params: { ids: ids.join(',') } })).data.map(withProductImages),
 };
 
 export const reviewService = {
     getReviews: async (productId) => (await apiClient.get(`/products/${productId}/reviews`)).data,
+    getReview: async (productId, reviewId) => (await apiClient.get(`/products/${productId}/reviews/${reviewId}`)).data,
     createReview: async (productId, data) => (await apiClient.post(`/products/${productId}/reviews`, data)).data,
 };
 
+export const cartService = {
+    get: async (session) => (await apiClient.get('/cart', session)).data,
+    add: async (items, session) => (await apiClient.post('/cart/items', { items }, session)).data,
+    setQuantity: async (productId, quantity, session) =>
+        (await apiClient.put(`/cart/items/${productId}`, { quantity }, session)).data,
+};
+
 export const orderService = {
-    createOrder: async (data) => (await apiClient.post('/orders', data)).data,
-    validateVoucher: async (code, orderSubtotal) =>
-        (await apiClient.post('/vouchers/validate', { code, orderSubtotal })).data,
+    createOrder: async (data, session) => (await apiClient.post('/orders', data, session)).data,
+    validateVoucher: async (code, orderSubtotal, session) =>
+        (await apiClient.post('/vouchers/validate', { code, orderSubtotal }, session)).data,
     getUserOrders: async (userId) => (await apiClient.get(`/orders/user/${userId}`)).data,
     getUserOrderById: async (userId, orderId) => (await apiClient.get(`/orders/user/${userId}/${orderId}`)).data,
     submitOrderActionRequest: async (orderId, requestType, reason) =>
@@ -101,15 +88,16 @@ export const orderService = {
     lookupOrder: async (orderCode, receiverPhone) =>
         (await apiClient.get('/orders/lookup', { params: { orderCode, receiverPhone } })).data,
     getOrderById: async (id) => (await apiClient.get(`/orders/${id}`)).data,
-    getAllOrders: async (status) => (await apiClient.get('/orders', { params: status ? { status } : {} })).data,
+    getAllOrders: async (status, { pendingCod } = {}) => (await apiClient.get('/orders', { params: { status, pendingCod } })).data,
     getOrderActionRequests: async (status = 'Pending') =>
         (await apiClient.get('/admin/order-requests', { params: status && status !== 'ALL' ? { status } : {} })).data,
     reviewOrderActionRequest: async (requestId, approve, note) =>
         (await apiClient.post(`/admin/order-requests/${requestId}/review`, { approve, note })).data,
     confirmOrder: async (id, changedByName) =>
         (await apiClient.post(`/orders/${id}/confirm`, { changedByName })).data,
-    updateStatus: async (id, status, { trackingNumber, carrier, note, changedByName } = {}) =>
-        (await apiClient.put(`/orders/${id}/status`, { status, trackingNumber, carrier, note, changedByName })).data,
+    updateStatus: async (id, status, { trackingNumber, carrier, note, changedByName, deliveryConfirmationSource } = {}) =>
+        (await apiClient.put(`/orders/${id}/status`, { status, trackingNumber, carrier, note, changedByName, deliveryConfirmationSource })).data,
+    reconcileCod: async (id, amount, reference) => (await apiClient.post(`/orders/${id}/cod-reconciliation`, { amount, reference })).data,
     recordDocumentPrint: async (id, documentType, changedByName) =>
         (await apiClient.post(`/orders/${id}/documents/print`, { documentType, changedByName })).data,
     connectToNewOrderNotifications: async (onNewOrder, onOrderConfirmed, onOrderStatusUpdated, onInventoryUpdated, onOrderActionRequested) => {
@@ -129,7 +117,8 @@ export const orderService = {
 };
 
 export const aiService = {
-    consult: async (message) => (await apiClient.post('/ai/consult', { message })).data,
+    consult: async (message, buildContext) =>
+        (await apiClient.post('/ai/consult', { message, buildContext }, { timeout: 40000 })).data,
     recommendBuild: async (data) => (await apiClient.post('/ai/build-recommendation', data)).data,
     getUpgradeSuggestions: async (productIds) => (await apiClient.get('/ai/upgrade-suggestions', { params: { productIds: productIds.join(',') } })).data,
 };
@@ -202,18 +191,6 @@ export const adminService = {
         params: { ...filters, format },
         responseType: 'blob',
     })).data,
-    getFaqs: async params => (await apiClient.get('/admin/faqs', { params })).data,
-    exportFaqs: async () => (await apiClient.get('/admin/faqs/export')).data,
-    createFaq: async data => (await apiClient.post('/admin/faqs', data)).data,
-    updateFaq: async (id, data) => (await apiClient.put(`/admin/faqs/${id}`, data)).data,
-    setFaqActive: async (id, isActive) => (await apiClient.patch(`/admin/faqs/${id}/active`, { isActive })).data,
-    deleteFaq: async id => (await apiClient.delete(`/admin/faqs/${id}`)).data,
-    importFaqs: async items => (await apiClient.post('/admin/faqs/import', items)).data,
-    getAiProviderSettings: async () => (await apiClient.get('/admin/ai-settings')).data,
-    saveOllamaSettings: async data => (await apiClient.put('/admin/ai-settings/ollama', data)).data,
-    saveGeminiSettings: async data => (await apiClient.put('/admin/ai-settings/gemini', data)).data,
-    testOllamaConnection: async () => (await apiClient.post('/admin/ai-settings/ollama/test', {})).data,
-    testGeminiConnection: async () => (await apiClient.post('/admin/ai-settings/gemini/test', {})).data,
 };
 
 export default apiClient;

@@ -30,6 +30,7 @@ public sealed record SystemConfigurationResponse(
     string DatabaseUsername,
     bool DatabasePasswordConfigured,
     bool DatabaseConnectionChangePendingRestart,
+    bool DatabaseManaged,
     bool AiApiKeyConfigured,
     string AiModel,
     decimal AiTemperature,

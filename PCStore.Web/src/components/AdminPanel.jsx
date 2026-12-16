@@ -1,10 +1,11 @@
-import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { ArrowLeft, BarChart3, Users, Package, FolderTree, Settings, Database, Loader2, X, Save, Search, Pencil, Eye, EyeOff, Tag, ImagePlus, Plus, Minus, ClipboardList, KeyRound, UserPlus, ShieldCheck, FileClock, Download, RefreshCw, UserRound, CircleHelp } from 'lucide-react';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { BarChart3, Users, Package, FolderTree, Settings, Database, Loader2, X, Save, Search, Pencil, Eye, EyeOff, Tag, ImagePlus, Plus, Minus, ClipboardList, KeyRound, UserPlus, ShieldCheck, FileClock, Download, RefreshCw } from 'lucide-react';
 import { adminService, orderService, getApiErrorMessage } from '../services/api';
-import FaqAdminSection from './FaqAdminSection';
-import SettingsWorkspace from './SettingsWorkspace';
 import OrderDocumentPreview from './OrderDocumentPreview';
 import CustomerLookup from './CustomerLookup';
+import WorkspaceLayout from './WorkspaceLayout';
+import AdminReportDashboard from './AdminReportDashboard';
+import { deliveryConfirmationLabels } from '../services/orderDelivery';
 import './AdminPanel.css';
 
 const TABS = [
@@ -21,7 +22,6 @@ const TABS = [
   { id: 'permissions', label: 'Phân quyền', icon: ShieldCheck },
   { id: 'audit-logs', label: 'Nhật ký hoạt động', icon: FileClock },
   { id: 'settings', label: 'Cấu hình', icon: Settings },
-  { id: 'faqs', label: 'Quản lý FAQ', icon: CircleHelp, adminOnly: true },
   { id: 'backup', label: 'Sao lưu', icon: Database },
 ];
 
@@ -33,6 +33,7 @@ const ORDER_STATUS_LABELS = {
   Shipping: 'Đã bàn giao vận chuyển / Đang giao hàng',
   Completed: 'Đã giao thành công',
   Cancelled: 'Đã hủy',
+  Refunded: 'Đã hoàn tiền',
   DeliveryFailed: 'Giao hàng thất bại',
 };
 
@@ -104,8 +105,6 @@ const REPORT_PURPOSE_LABELS = {
   general: 'Đa dụng',
 };
 
-const REPORT_COLORS = ['#22d3ee', '#3b82f6', '#a78bfa', '#34d399', '#fbbf24', '#fb7185'];
-
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({
   '&': '&amp;',
   '<': '&lt;',
@@ -167,7 +166,7 @@ const exportEmployeeCsv = employees => {
     ])
   ];
   const csv = rows.map(row => row.map(value => `"${String(value ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' });
   const fileName = `bao-cao-nhan-vien-${Date.now()}.csv`;
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -189,14 +188,10 @@ function AdminEmptyState({ title, description, icon: Icon = Package }) {
   );
 }
 
-export default function AdminPanel({ onClose, staffName = 'Nhân viên', currentUserId, catalogOnly = false, permissions = [], isAdministrator = false }) {
+export default function AdminPanel({ onClose, staffName = 'Nhân viên', currentUser, onUserUpdated, onLogout, catalogOnly = false, permissions = [], isAdministrator = false }) {
   const [tab, setTab] = useState(catalogOnly ? 'products' : 'stats');
-  const [sectionRevision, setSectionRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [stats, setStats] = useState(null);
-  const [reportRevision, setReportRevision] = useState(0);
-  const [reportRenderMs, setReportRenderMs] = useState(null);
-  const reportLoadStartedAt = useRef(null);
   const reportRequestId = useRef(0);
   const [users, setUsers] = useState([]);
   const [accounts, setAccounts] = useState([]);
@@ -239,7 +234,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
   const [settings, setSettings] = useState([]);
   const [systemConfiguration, setSystemConfiguration] = useState({
     database: { host: '', port: 5432, database: '', username: '', password: '' },
-    ai: { apiKey: '', model: 'gemini-3.8-flash', temperature: 0.7, maxTokens: 1024, ragTopK: 5, ragThreshold: 0.65 },
+    ai: { apiKey: '', model: 'gemini-3.5-flash-lite', temperature: 0.7, maxTokens: 1024, ragTopK: 5, ragThreshold: 0.65 },
   });
   const [systemConfigurationStatus, setSystemConfigurationStatus] = useState(null);
   const [configurationHealth, setConfigurationHealth] = useState({ database: null, ai: null });
@@ -289,32 +284,18 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
     return () => window.clearInterval(intervalId);
   }, []);
 
-  useLayoutEffect(() => {
-    if (reportLoadStartedAt.current === null) return;
-    setReportRenderMs(Math.round(performance.now() - reportLoadStartedAt.current));
-    reportLoadStartedAt.current = null;
-  }, [reportRevision]);
-
   const loadTab = useCallback(async (t) => {
     const requestId = t === 'stats' ? ++reportRequestId.current : null;
     if (t !== 'stats') reportRequestId.current += 1;
     if (t === 'stats' && statsFromDate && statsToDate && statsFromDate > statsToDate) {
-      reportLoadStartedAt.current = null;
       setLoading(false);
       setMsg('Ngày bắt đầu không được lớn hơn ngày kết thúc.');
-      return;
-    }
-    if (t === 'faqs') {
-      setSectionRevision(value => value + 1);
-      setLoading(false);
-      setMsg('');
       return;
     }
     setLoading(true);
     setMsg('');
     try {
       if (t === 'stats') {
-        reportLoadStartedAt.current = performance.now();
         const [statsData, categoryData] = await Promise.all([
           adminService.getStats(statsFromDate, statsToDate, statsCategoryId === 'ALL' ? undefined : Number(statsCategoryId)),
           adminService.getCategories(),
@@ -322,7 +303,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
         if (requestId !== reportRequestId.current) return;
         setStats(statsData);
         setCategories(categoryData);
-        setReportRevision(revision => revision + 1);
       }
       if (t === 'accounts') setAccounts(await adminService.getAccounts());
       if (t === 'permissions') setPermissionMatrix(await adminService.getRolePermissions(permissionRole));
@@ -408,7 +388,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
       }
     } catch (error) {
       if (t === 'stats' && requestId !== reportRequestId.current) return;
-      if (t === 'stats') reportLoadStartedAt.current = null;
       setMsg(getApiErrorMessage(error, 'Không thể tải dữ liệu. Hãy làm mới hoặc thử lại.'));
     }
     finally {
@@ -445,6 +424,46 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
           connection = connected;
         } catch {
           if (active) setMsg('Không kết nối được cập nhật tồn kho realtime. Hãy làm mới danh sách để kiểm tra thay đổi.');
+        }
+      };
+      void connect();
+      return () => {
+        active = false;
+        void connection?.stop();
+      };
+    }
+    if (tab === 'stats') {
+      let active = true;
+      let connection;
+      const refreshStats = async () => {
+        if (!active) return;
+        try {
+          const statsData = await adminService.getStats(
+            statsFromDate,
+            statsToDate,
+            statsCategoryId === 'ALL' ? undefined : Number(statsCategoryId),
+          );
+          if (active) setStats(statsData);
+        } catch {
+          // Keep current report state if background refresh fails
+        }
+      };
+      const connect = async () => {
+        try {
+          const connected = await orderService.connectToNewOrderNotifications(
+            refreshStats,
+            refreshStats,
+            refreshStats,
+            undefined,
+            refreshStats,
+          );
+          if (!active) {
+            await connected.stop();
+            return;
+          }
+          connection = connected;
+        } catch {
+          // Realtime updates are optional for reports
         }
       };
       void connect();
@@ -497,7 +516,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
       active = false;
       connection?.stop();
     };
-  }, [tab, orderActionFilter]);
+  }, [tab, orderActionFilter, statsFromDate, statsToDate, statsCategoryId]);
 
   const handleReviewOrderAction = async (actionRequest, approve) => {
     setReviewingRequestId(actionRequest.id);
@@ -656,7 +675,9 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
     const end = new Date();
     end.setHours(0, 0, 0, 0);
     const start = new Date(end);
-    if (preset === '7days') {
+    if (preset === 'today') {
+      // start and end are both today
+    } else if (preset === '7days') {
       start.setDate(start.getDate() - 6);
     } else if (preset === 'month') {
       start.setDate(1);
@@ -682,28 +703,50 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
             ['Từ ngày', statsFromDate],
             ['Đến ngày', statsToDate],
             ['Danh mục', categories.find(category => String(category.id) === statsCategoryId)?.name || 'Tất cả'],
-            ['Doanh thu', stats.totalRevenue || 0],
+            ['Doanh thu hoàn tất', stats.totalRevenue || 0],
+            ['Giá trị đơn đang xử lý', stats.pendingRevenue || 0],
+            ['Đã thu / Đã đối soát COD', stats.reconciledRevenue || 0],
+            ['Chờ đối soát COD', stats.unreconciledCodRevenue || 0],
             ['Tổng đơn hàng', stats.totalOrders || 0],
             ['Đơn hoàn tất', stats.completedOrders || 0],
+            ['Đơn đang xử lý', stats.processingOrders || 0],
             ['Đơn hủy / thất bại', stats.cancelledOrders || 0],
-            ['Đơn chờ xử lý', stats.pendingOrders || 0],
+            ['Đơn hoàn tiền', stats.refundedOrders || 0],
             ['Số linh kiện bán ra', stats.totalComponentsSold || 0],
             ['Giá trị trung bình / đơn', stats.averageOrderValue || 0],
             ['Tăng trưởng so với kỳ trước (%)', stats.growthRate || 0],
           ]],
           ['Doanh thu theo ngày', [
-            ['Ngày', 'Doanh thu', 'Số đơn'],
-            ...(stats.revenueByDay || []).map(item => [item.label, item.revenue, item.orders]),
+            ['Ngày', 'Doanh thu hoàn tất', 'Giá trị đang xử lý', 'Đơn hoàn tất', 'Tổng đơn'],
+            ...(stats.revenueByDay || []).map(item => [item.label, item.revenue, item.pendingRevenue || 0, item.orders, item.totalOrders ?? item.orders]),
           ]],
           ['Doanh thu theo danh mục', [
-            ['Danh mục', 'Doanh thu', 'Số đơn'],
-            ...(stats.revenueByCategory || []).map(item => [item.category, item.revenue, item.orders]),
+            ['Danh mục', 'Doanh thu', 'Số đơn', 'Số lượng bán'],
+            ...(stats.revenueByCategory || []).map(item => [item.category, item.revenue, item.orders, item.unitsSold || 0]),
           ]],
           ['Top 10 linh kiện', [
             ['Xếp hạng', 'Linh kiện', 'Danh mục', 'Số lượng bán', 'Doanh thu'],
             ...(stats.topSellingComponents || []).map((item, index) => [index + 1, item.productName, item.categoryName, item.unitsSold, item.revenue]),
           ]],
-          ['Cấu hình PC', [
+          ['Thanh toán', [
+            ['Phương thức', 'Doanh thu', 'Số đơn', 'Đã đối soát', 'Doanh thu đã đối soát'],
+            ...(stats.revenueByPaymentMethod || []).map(item => [item.paymentMethod, item.revenue, item.orders, item.reconciledOrders || 0, item.reconciledRevenue || 0]),
+          ]],
+          ['Lịch sử mua hàng', [
+            ['Mã đơn', 'Thời gian đặt', 'Khách hàng', 'SĐT', 'Sản phẩm', 'Thanh toán', 'Trạng thái thanh toán', 'Trạng thái đơn', 'Tổng tiền'],
+            ...(stats.purchaseHistory || []).map(order => [
+              order.orderCode,
+              new Date(order.createdAt).toLocaleString('vi-VN'),
+              order.receiverName || 'Khách lẻ',
+              order.receiverPhone || '',
+              (order.items || []).map(item => `${item.productName} x${item.quantity}`).join('; '),
+              order.paymentMethod || 'COD',
+              order.isPaid ? 'Đã thanh toán' : (order.status === 'Completed' && order.paymentMethod === 'COD' ? 'Chờ đối soát COD' : 'Chưa thanh toán'),
+              ORDER_STATUS_LABELS[order.status] || order.status,
+              order.totalAmount || 0,
+            ]),
+          ]],
+          ...((stats.pcBuildTrends || []).length > 0 ? [['Cấu hình PC', [
             ['Mục đích', 'Số cấu hình', 'Tương thích', 'Giá trung bình'],
             ...(stats.pcBuildTrends || []).map(item => [
               REPORT_PURPOSE_LABELS[item.purpose] || item.purpose,
@@ -711,11 +754,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
               item.compatibleConfigurations,
               item.averageConfigurationPrice,
             ]),
-          ]],
-          ['Thanh toán', [
-            ['Phương thức', 'Doanh thu', 'Số đơn'],
-            ...(stats.revenueByPaymentMethod || []).map(item => [item.paymentMethod, item.revenue, item.orders]),
-          ]],
+          ]]] : []),
         ];
         const worksheetXml = sheets.map(([name, rows]) => `
           <Worksheet ss:Name="${escapeXml(name)}"><Table>
@@ -742,24 +781,25 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
         downloadBlob(new Blob(['\uFEFF', excelXml], { type: 'application/vnd.ms-excel;charset=utf-8;' }), `${fileName}.xls`);
       } else {
         const html2pdf = (await import('html2pdf.js')).default;
-        const rows = [
-          ['Ngày', 'Doanh thu', 'Số đơn'],
-          ...(stats.revenueByDay || []).map(item => [item.label, `${Number(item.revenue || 0).toLocaleString('vi-VN')}đ`, item.orders]),
-        ];
+        const dailyRows = (stats.revenueByDay || [])
+          .filter(item => Number(item.revenue || 0) > 0 || Number(item.totalOrders || 0) > 0)
+          .map(item =>
+            `<tr><td>${escapeHtml(item.label)}</td><td>${Number(item.revenue || 0).toLocaleString('vi-VN')}đ</td><td>${Number(item.pendingRevenue || 0).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td><td>${item.totalOrders ?? item.orders}</td></tr>`
+          ).join('');
         const categoryRows = (stats.revenueByCategory || []).map(item =>
-          `<tr><td>${escapeHtml(item.category)}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td></tr>`
+          `<tr><td>${escapeHtml(item.category)}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td><td>${item.unitsSold || 0}</td></tr>`
         ).join('');
         const paymentRows = (stats.revenueByPaymentMethod || []).map(item =>
-          `<tr><td>${escapeHtml(item.paymentMethod)}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td></tr>`
+          `<tr><td>${escapeHtml(item.paymentMethod)}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td><td>${item.orders}</td><td>${item.reconciledOrders || 0}/${item.orders}</td></tr>`
         ).join('');
         const topRows = (stats.topSellingComponents || []).map((item, index) =>
           `<tr><td>${index + 1}</td><td>${escapeHtml(item.productName)}</td><td>${escapeHtml(item.categoryName)}</td><td>${item.unitsSold}</td><td>${Number(item.revenue).toLocaleString('vi-VN')}đ</td></tr>`
         ).join('');
+        const historyRows = (stats.purchaseHistory || []).slice(0, 50).map(order =>
+          `<tr><td>${escapeHtml(order.orderCode)}</td><td>${escapeHtml(new Date(order.createdAt).toLocaleString('vi-VN'))}</td><td>${escapeHtml(order.receiverName || 'Khách lẻ')}</td><td>${escapeHtml(ORDER_STATUS_LABELS[order.status] || order.status)}</td><td>${Number(order.totalAmount || 0).toLocaleString('vi-VN')}đ</td></tr>`
+        ).join('');
         const buildRows = (stats.pcBuildTrends || []).map(item =>
           `<tr><td>${escapeHtml(REPORT_PURPOSE_LABELS[item.purpose] || item.purpose)}</td><td>${item.configurations}</td><td>${item.compatibleConfigurations}</td><td>${Number(item.averageConfigurationPrice).toLocaleString('vi-VN')}đ</td></tr>`
-        ).join('');
-        const dailyRows = rows.slice(1).map(row =>
-          `<tr><td>${escapeHtml(row[0])}</td><td>${escapeHtml(row[1])}</td><td>${escapeHtml(row[2])}</td></tr>`
         ).join('');
         const report = document.createElement('div');
         report.style.cssText = 'width:780px;padding:28px;color:#111827;background:#fff;font-family:Arial,sans-serif;font-size:12px;';
@@ -767,21 +807,23 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
           <h1 style="font-size:22px;margin:0 0 6px;">BÁO CÁO VÀ THỐNG KÊ DOANH THU</h1>
           <p style="margin:0 0 18px;">Thời gian: ${escapeHtml(statsFromDate)} - ${escapeHtml(statsToDate)} · Danh mục: ${escapeHtml(categories.find(category => String(category.id) === statsCategoryId)?.name || 'Tất cả')}</p>
           <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><tbody>
-            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Doanh thu</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.totalRevenue || 0).toLocaleString('vi-VN')}đ</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Đơn hoàn tất</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.completedOrders || 0}</td></tr>
-            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Tổng đơn</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.totalOrders || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Giá trị TB / đơn</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.averageOrderValue || 0).toLocaleString('vi-VN')}đ</td></tr>
-            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Linh kiện bán ra</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.totalComponentsSold || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Hủy / thất bại</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.cancelledOrders || 0}</td></tr>
-            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Đơn chờ xử lý</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.pendingOrders || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Tăng trưởng</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.growthRate || 0).toFixed(1)}%</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Doanh thu hoàn tất</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.totalRevenue || 0).toLocaleString('vi-VN')}đ</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Giá trị đang xử lý</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.pendingRevenue || 0).toLocaleString('vi-VN')}đ</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Tổng đơn hàng</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.totalOrders || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Đơn hoàn tất</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.completedOrders || 0}</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Giá trị TB / đơn</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.averageOrderValue || 0).toLocaleString('vi-VN')}đ</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Linh kiện bán ra</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.totalComponentsSold || 0}</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Đơn đang xử lý</th><td style="padding:6px;border:1px solid #cbd5e1;">${stats.processingOrders || 0}</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Hủy / Hoàn / Lỗi</th><td style="padding:6px;border:1px solid #cbd5e1;">${(stats.cancelledOrders || 0) + (stats.refundedOrders || 0)}</td></tr>
+            <tr><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Chờ đối soát COD</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.unreconciledCodRevenue || 0).toLocaleString('vi-VN')}đ (${stats.unreconciledCodOrders || 0} đơn)</td><th style="text-align:left;padding:6px;border:1px solid #cbd5e1;">Tăng trưởng</th><td style="padding:6px;border:1px solid #cbd5e1;">${Number(stats.growthRate || 0).toFixed(1)}%</td></tr>
           </tbody></table>
           <h2 style="font-size:16px;">Doanh thu theo ngày</h2>
-          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Ngày</th><th>Doanh thu</th><th>Số đơn</th></tr></thead><tbody>${dailyRows}</tbody></table>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Ngày</th><th>Doanh thu hoàn tất</th><th>Đang xử lý</th><th>Đơn hoàn tất</th><th>Tổng đơn</th></tr></thead><tbody>${dailyRows || '<tr><td colspan="5">Chưa có dữ liệu</td></tr>'}</tbody></table>
           <h2 style="font-size:16px;">Doanh thu theo danh mục</h2>
-          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Danh mục</th><th>Doanh thu</th><th>Số đơn</th></tr></thead><tbody>${categoryRows}</tbody></table>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Danh mục</th><th>Doanh thu</th><th>Số đơn</th><th>Số lượng</th></tr></thead><tbody>${categoryRows || '<tr><td colspan="4">Chưa có dữ liệu</td></tr>'}</tbody></table>
           <h2 style="font-size:16px;">Theo phương thức thanh toán</h2>
-          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Phương thức</th><th>Doanh thu</th><th>Số đơn</th></tr></thead><tbody>${paymentRows}</tbody></table>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Phương thức</th><th>Doanh thu</th><th>Số đơn</th><th>Đã đối soát</th></tr></thead><tbody>${paymentRows || '<tr><td colspan="4">Chưa có dữ liệu</td></tr>'}</tbody></table>
           <h2 style="font-size:16px;">Top 10 linh kiện bán chạy</h2>
-          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>#</th><th>Linh kiện</th><th>Danh mục</th><th>Số lượng</th><th>Doanh thu</th></tr></thead><tbody>${topRows}</tbody></table>
-          <h2 style="font-size:16px;">Xu hướng cấu hình PC</h2>
-          <table style="width:100%;border-collapse:collapse;"><thead><tr><th>Mục đích</th><th>Số cấu hình</th><th>Tương thích</th><th>Giá trung bình</th></tr></thead><tbody>${buildRows}</tbody></table>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>#</th><th>Linh kiện</th><th>Danh mục</th><th>Số lượng</th><th>Doanh thu</th></tr></thead><tbody>${topRows || '<tr><td colspan="5">Chưa có dữ liệu</td></tr>'}</tbody></table>
+          <h2 style="font-size:16px;">Lịch sử mua hàng trong kỳ</h2>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:18px;"><thead><tr><th>Mã đơn</th><th>Thời gian</th><th>Khách hàng</th><th>Trạng thái</th><th>Tổng tiền</th></tr></thead><tbody>${historyRows || '<tr><td colspan="5">Chưa có đơn hàng</td></tr>'}</tbody></table>
+          ${buildRows ? `<h2 style="font-size:16px;">Xu hướng cấu hình PC</h2><table style="width:100%;border-collapse:collapse;"><thead><tr><th>Mục đích</th><th>Số cấu hình</th><th>Tương thích</th><th>Giá trung bình</th></tr></thead><tbody>${buildRows}</tbody></table>` : ''}
           <style>th,td{border:1px solid #cbd5e1;padding:6px;text-align:left}thead{background:#e2e8f0}tr{page-break-inside:avoid}</style>`;
         document.body.appendChild(report);
         try {
@@ -1199,10 +1241,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
   const handleSaveSystemConfiguration = async () => {
     setConfigurationAction('save');
     try {
-      const result = await adminService.updateSystemConfiguration({
-        ...systemConfiguration,
-        ai: { ...systemConfiguration.ai, apiKey: '', model: '' },
-      });
+      const result = await adminService.updateSystemConfiguration(systemConfiguration);
       const configuration = await adminService.getSystemConfiguration();
       setSystemConfigurationStatus(configuration);
       setSystemConfiguration(current => ({
@@ -1300,105 +1339,47 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
       ? 'border-rose-800 bg-rose-950/30 text-rose-200'
       : 'border-cyan-950 bg-[#111a2e] text-slate-400';
 
+  const visibleTabs = TABS.filter(item => {
+    if (catalogOnly && !['products', 'inventory', 'promotions', 'categories', 'orders', 'order-requests'].includes(item.id)) return false;
+    const moduleByTab = {
+      stats: 'reports', orders: 'orders', 'order-requests': 'orders', customers: 'customers',
+      products: 'catalog', categories: 'catalog', inventory: 'inventory', promotions: 'promotions',
+      users: 'employees', accounts: 'accounts', permissions: 'permissions', 'audit-logs': 'auditlogs',
+      settings: 'settings', backup: 'backup',
+    };
+    return isAdministrator || permissions.some(permission => permission.module === moduleByTab[item.id]
+      && permission.action === 'view'
+      && permission.isAllowed);
+  });
   const activeTab = TABS.find(item => item.id === tab) ?? TABS[0];
   const latestRestorableBackup = backups.find(backup => !backup.isSafetyBackup);
 
   return (
-    <div className="admin-workspace fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-2 backdrop-blur-sm sm:p-4">
-      <div className="flex h-[92vh] max-h-[92vh] w-full max-w-[1500px] overflow-hidden rounded-[30px] border border-slate-200 bg-[#edf3ff] shadow-[0_35px_90px_rgba(15,23,42,0.18)]">
-        <aside className="flex w-[68px] shrink-0 flex-col border-r border-slate-200 bg-white/80 p-2 sm:w-[240px] sm:p-4">
-          <div className="mb-6 flex items-center gap-3">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-700 via-cyan-500 to-sky-300 shadow-lg shadow-blue-500/30">
-              <ShieldCheck className="h-5 w-5 text-white" />
-            </span>
-            <div className="hidden min-w-0 sm:block">
-              <p className="text-[9px] font-black uppercase tracking-[0.24em] text-sky-700">PCSTORE · WORKSPACE</p>
-              <h2 className="truncate text-lg font-black leading-tight tracking-tight text-slate-900">Trung tâm quản trị</h2>
-            </div>
-          </div>
-
-          <p className="mb-4 hidden px-2 text-[10px] font-black uppercase tracking-[0.18em] text-slate-500 sm:block">Không gian của bạn</p>
-
-          <nav className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
-            {TABS.filter(item => {
-              if (item.adminOnly && !isAdministrator) return false;
-              if (catalogOnly && !['products', 'inventory', 'promotions', 'categories', 'orders', 'order-requests'].includes(item.id)) return false;
-              const moduleByTab = {
-                stats: 'reports', orders: 'orders', 'order-requests': 'orders', customers: 'customers',
-                products: 'catalog', categories: 'catalog', inventory: 'inventory', promotions: 'promotions',
-                users: 'employees', accounts: 'accounts', permissions: 'permissions', 'audit-logs': 'auditlogs',
-                settings: 'settings', backup: 'backup',
-              };
-              return isAdministrator || permissions.some(permission => permission.module === moduleByTab[item.id]
-                && permission.action === 'view'
-                && permission.isAllowed);
-            }).map(t => {
-              const Icon = t.icon;
-              const isActive = tab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTab(t.id)}
-                  title={t.label}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`flex w-full items-center justify-center gap-2 rounded-2xl px-1.5 py-2.5 text-left text-sm font-semibold transition sm:justify-between sm:px-3 ${isActive ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-[0_12px_20px_rgba(59,130,246,0.2)]' : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'}`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <span className={`flex h-7 w-7 items-center justify-center rounded-xl ${isActive ? 'bg-white/10 text-white' : 'bg-slate-100 text-slate-500'}`}>
-                      <Icon className="h-3.5 w-3.5" />
-                    </span>
-                    <span className="hidden truncate sm:inline">{t.label}</span>
-                  </span>
-                  {isActive && <span className="hidden text-[10px] font-black uppercase tracking-[0.16em] text-blue-100 sm:inline">ON</span>}
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="mt-3 border-t border-slate-200 pt-3 text-sm text-slate-600">
-            <div className="mb-2 flex items-center justify-center gap-2 rounded-xl bg-slate-100 px-2 py-2.5 sm:justify-start sm:px-3">
-              <UserRound className="h-4 w-4 shrink-0 text-blue-600" />
-              <span className="hidden truncate text-xs font-semibold text-slate-700 sm:inline">{staffName}</span>
-            </div>
-            <button type="button" onClick={onClose} className="flex w-full items-center justify-center gap-2 rounded-xl px-2 py-2.5 text-xs font-semibold transition hover:bg-blue-50 hover:text-blue-700 sm:justify-start sm:px-3" aria-label="Về cửa hàng">
-              <ArrowLeft className="h-4 w-4 shrink-0" />
-              <span className="hidden sm:inline">Về cửa hàng</span>
-            </button>
-          </div>
-        </aside>
-
-        <main className="flex min-w-0 flex-1 flex-col bg-[#edf3ff]">
-          <header className="flex items-center justify-between gap-3 border-b border-slate-200 bg-[linear-gradient(135deg,#081827_0%,#10253f_38%,#173d63_100%)] px-3 py-3 text-white sm:px-5 sm:py-4">
-            <div className="min-w-0">
-              <p className="text-[9px] font-black uppercase tracking-[0.22em] text-cyan-300">PCSTORE · ADMIN WORKSPACE</p>
-              <p className="mt-0.5 truncate text-xs font-semibold text-slate-100 sm:text-sm">Xin chào, {staffName}. Chọn khu vực quản trị để bắt đầu.</p>
-            </div>
-            <div className="flex shrink-0 items-center gap-2 sm:gap-3">
-              <span className="hidden items-center gap-2 rounded-xl border border-emerald-400/20 bg-emerald-400/10 px-3 py-2 text-[11px] font-semibold text-emerald-200 sm:inline-flex">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                Đang làm việc
-              </span>
-              <button type="button" onClick={onClose} className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-2.5 py-2 text-[11px] font-semibold text-slate-100 transition hover:bg-white/10 sm:px-3">
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Về cửa hàng</span>
-              </button>
-            </div>
-          </header>
-
-          <div className="flex-1 overflow-y-auto px-3 py-4 text-xs text-slate-700 sm:px-5 sm:py-5">
-            <div className="mb-5 flex items-center justify-between gap-3 rounded-[26px] border border-slate-200/80 bg-white/85 p-4 shadow-[0_12px_28px_rgba(148,163,184,0.12)] backdrop-blur-sm">
-              <div>
-                <p className="text-[10px] font-black uppercase tracking-[0.18em] text-blue-600">Bảng điều khiển</p>
-                <h1 className="mt-1 text-[26px] font-black tracking-tight text-slate-900">{activeTab.label}</h1>
-                <p className="mt-1 text-sm text-slate-500">Theo dõi và xử lý công việc tại một nơi.</p>
-              </div>
-              <button type="button" onClick={() => loadTab(tab)} disabled={loading} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-600 shadow-sm transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50">
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                Làm mới
-              </button>
-            </div>
-
+    <WorkspaceLayout
+      className="admin-workspace text-xs text-slate-700"
+      title={catalogOnly ? 'Sản phẩm & danh mục' : 'Trung tâm quản trị'}
+      backLabel={catalogOnly ? 'Về trung tâm làm việc' : undefined}
+      workspaceIcon={ShieldCheck}
+      staffName={staffName}
+      currentUser={currentUser}
+      onUserUpdated={onUserUpdated}
+      onLogout={onLogout}
+      onClose={onClose}
+      tabs={visibleTabs}
+      tab={tab}
+      activeLabel={activeTab.label}
+      onTabChange={setTab}
+      onReload={() => loadTab(tab)}
+      loading={loading}
+      overlays={documentOrder && (
+        <OrderDocumentPreview
+          orderId={documentOrder.orderId}
+          documentType={documentOrder.documentType}
+          staffName={staffName}
+          onClose={() => setDocumentOrder(null)}
+        />
+      )}
+    >
             {msg && <div role="status" className="mb-4 flex items-start justify-between gap-3 rounded-2xl border border-blue-100 bg-blue-50 px-4 py-3 text-xs font-medium text-blue-800 shadow-sm"><span>{msg}</span><button type="button" onClick={() => setMsg('')} aria-label="Đóng thông báo" className="shrink-0 text-blue-500 hover:text-blue-800"><X className="h-4 w-4" /></button></div>}
 
             {loading ? (
@@ -1406,239 +1387,29 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
             ) : (
               <>
                 {tab === 'stats' && stats && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white/90 p-3 shadow-[0_10px_24px_rgba(148,163,184,0.08)]">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <label className="text-[10px] text-slate-500">
-                        Khoảng thời gian
-                        <select value={statsPreset} onChange={event => setRevenuePreset(event.target.value)} className="mt-1 block rounded-xl border border-slate-300 bg-slate-50 px-2 py-1.5 text-slate-700 outline-none focus:border-blue-400">
-                          <option value="30days">30 ngày gần nhất</option>
-                          <option value="today">Hôm nay</option>
-                          <option value="7days">7 ngày qua</option>
-                          <option value="month">Tháng này</option>
-                          <option value="quarter">Quý này</option>
-                          <option value="custom">Tùy chọn</option>
-                        </select>
-                      </label>
-                      <label className="text-[10px] text-slate-500">
-                        Từ
-                        <input type="date" value={statsFromDate} onChange={event => { setStatsPreset('custom'); setStatsFromDate(event.target.value); }} className="mt-1 block rounded-xl border border-slate-300 bg-slate-50 px-2 py-1.5 text-slate-700 outline-none focus:border-blue-400" />
-                      </label>
-                      <label className="text-[10px] text-slate-500">
-                        Đến
-                        <input type="date" value={statsToDate} onChange={event => { setStatsPreset('custom'); setStatsToDate(event.target.value); }} className="mt-1 block rounded-xl border border-slate-300 bg-slate-50 px-2 py-1.5 text-slate-700 outline-none focus:border-blue-400" />
-                      </label>
-                      <label className="text-[10px] text-slate-500">
-                        Danh mục linh kiện
-                        <select value={statsCategoryId} onChange={event => setStatsCategoryId(event.target.value)} className="mt-1 block min-w-40 rounded-xl border border-slate-300 bg-slate-50 px-2 py-1.5 text-slate-700 outline-none focus:border-blue-400">
-                          <option value="ALL">Tất cả danh mục</option>
-                          {categories.map(category => <option key={category.id} value={category.id}>{category.name}</option>)}
-                        </select>
-                      </label>
-                      <button type="button" onClick={() => loadTab('stats')} className="rounded-xl bg-gradient-to-r from-blue-600 to-cyan-500 px-3 py-1.5 text-[10px] font-bold text-white shadow-[0_8px_18px_rgba(59,130,246,0.25)] hover:opacity-95">
-                        Áp dụng
-                      </button>
-                    </div>
-                    <div className="flex gap-2">
-                      {reportRenderMs !== null && (
-                        <span role="status" className={`self-center text-[9px] ${reportRenderMs < 2000 ? 'text-emerald-600' : 'text-amber-600'}`}>
-                          Báo cáo tải + render {reportRenderMs} ms
-                        </span>
-                      )}
-                      <button type="button" onClick={() => handleExportRevenueReport('xls')} disabled={reportExporting} className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[10px] font-bold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50">
-                        {reportExporting ? 'Đang xuất...' : 'Xuất Excel'}
-                      </button>
-                      <button type="button" onClick={() => handleExportRevenueReport('pdf')} disabled={reportExporting} className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-[10px] font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50">
-                        {reportExporting ? 'Đang xuất...' : 'Xuất PDF'}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-                    {[
-                      { label: 'Doanh thu', value: `${Number(stats.totalRevenue || 0).toLocaleString('vi-VN')}đ`, color: 'text-blue-600' },
-                      { label: 'Đơn hoàn tất', value: stats.completedOrders || 0, color: 'text-slate-800' },
-                      { label: 'Tổng đơn', value: stats.totalOrders || 0, color: 'text-slate-800' },
-                      { label: 'Linh kiện bán ra', value: stats.totalComponentsSold || 0, color: 'text-cyan-700' },
-                      { label: 'Hủy / thất bại', value: stats.cancelledOrders || 0, color: 'text-rose-600' },
-                      { label: 'TB / đơn', value: `${Number(stats.averageOrderValue || 0).toLocaleString('vi-VN')}đ`, color: 'text-emerald-600' },
-                    ].map(s => (
-                      <div key={s.label} className="rounded-2xl border border-slate-200 bg-white/90 p-4 shadow-[0_10px_22px_rgba(148,163,184,0.06)]">
-                        <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">{s.label}</p>
-                        <p className={`mt-2 text-lg font-black ${s.color}`}>{s.value}</p>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="grid gap-4 lg:grid-cols-[1.7fr_1fr]">
-                    <div className="rounded-2xl border border-slate-200 bg-white/90 p-4 shadow-[0_10px_24px_rgba(148,163,184,0.08)]">
-                      <div className="mb-3 flex items-center justify-between">
-                        <h3 className="font-bold text-blue-700">Xu hướng doanh thu</h3>
-                        <span className={`text-[10px] font-bold ${Number(stats.growthRate || 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                          {Number(stats.growthRate || 0) >= 0 ? '+' : ''}{Number(stats.growthRate || 0).toFixed(1)}% so với kỳ trước
-                        </span>
-                      </div>
-                      <div className="flex h-52 items-end gap-2 overflow-x-auto pb-2">
-                        {(stats.revenueByDay || []).map(item => {
-                          const maxValue = Math.max(...(stats.revenueByDay || []).map(day => day.revenue || 0), 1);
-                          const height = Math.max(12, ((item.revenue || 0) / maxValue) * 100);
-                          return (
-                            <div key={`${item.date}-${item.label}`} className="flex min-w-[32px] flex-1 flex-col items-center gap-2">
-                              <div className="flex h-full w-full items-end justify-center">
-                                <div className="w-full rounded-t-md bg-gradient-to-t from-cyan-500 to-cyan-300" style={{ height: `${height}%` }} title={`${item.label}: ${Number(item.revenue || 0).toLocaleString('vi-VN')}đ`} />
-                              </div>
-                              <span className="text-[9px] text-slate-400">{item.label}</span>
-                            </div>
-                          );
-                        })}
-                      </div>
-                      {(() => {
-                        const points = stats.revenueByDay || [];
-                        if (points.length === 0) return <p className="text-center text-[10px] text-slate-500">Chưa có dữ liệu để vẽ biểu đồ đường.</p>;
-                        const maxValue = Math.max(...points.map(point => Number(point.revenue || 0)), 1);
-                        const plotted = points.map((point, index) => {
-                          const x = points.length === 1 ? 400 : index / (points.length - 1) * 800;
-                          const y = 166 - Number(point.revenue || 0) / maxValue * 145;
-                          return `${x},${y}`;
-                        }).join(' ');
-                        return (
-                          <div className="mt-3 border-t border-cyan-950 pt-3">
-                            <p className="mb-2 text-[9px] text-slate-500">Biểu đồ đường · doanh thu theo ngày</p>
-                            <svg viewBox="0 0 800 180" preserveAspectRatio="none" role="img" aria-label="Biểu đồ đường doanh thu theo ngày" className="h-24 w-full overflow-visible">
-                              <polyline points={plotted} fill="none" stroke="#a78bfa" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-                              {points.map((point, index) => {
-                                const x = points.length === 1 ? 400 : index / (points.length - 1) * 800;
-                                const y = 166 - Number(point.revenue || 0) / maxValue * 145;
-                                return <circle key={point.date} cx={x} cy={y} r="4" fill="#a78bfa"><title>{point.label}: {Number(point.revenue || 0).toLocaleString('vi-VN')}đ</title></circle>;
-                              })}
-                            </svg>
-                          </div>
-                        );
-                      })()}
-                    </div>
-
-                    <div className="rounded-xl border border-cyan-950 bg-[#111a2e] p-4">
-                      <h3 className="mb-3 font-bold text-cyan-300">Doanh thu theo danh mục</h3>
-                      <div className="space-y-3">
-                        {(stats.revenueByCategory || []).map(item => {
-                          const percent = Math.max(12, ((item.revenue || 0) / Math.max(...(stats.revenueByCategory || []).map(c => c.revenue || 0), 1)) * 100);
-                          return (
-                            <div key={item.category}>
-                              <div className="mb-1 flex items-center justify-between text-[10px] text-slate-300">
-                                <span>{item.category}</span>
-                                <span>{Number(item.revenue || 0).toLocaleString('vi-VN')}đ</span>
-                              </div>
-                              <div className="h-2 rounded-full bg-slate-800">
-                                <div className="h-2 rounded-full bg-gradient-to-r from-cyan-400 to-blue-500" style={{ width: `${percent}%` }} />
-                              </div>
-                            </div>
-                          );
-                        })}
-                        {(!stats.revenueByCategory || stats.revenueByCategory.length === 0) && (
-                          <p className="text-[10px] text-slate-400">Chưa có dữ liệu doanh thu theo danh mục trong khoảng thời gian này.</p>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="grid gap-4 md:grid-cols-2">
-                    <div className="rounded-xl border border-cyan-950 bg-[#111a2e] p-4">
-                      <h3 className="mb-3 font-bold text-cyan-300">Cơ cấu doanh thu theo thanh toán</h3>
-                      {(() => {
-                        const payments = stats.revenueByPaymentMethod || [];
-                        const paymentTotal = payments.reduce((sum, item) => sum + Number(item.revenue || 0), 0);
-                        let position = 0;
-                        const gradient = payments.map((item, index) => {
-                          const start = position;
-                          position += paymentTotal ? Number(item.revenue || 0) / paymentTotal * 100 : 0;
-                          return `${REPORT_COLORS[index % REPORT_COLORS.length]} ${start}% ${position}%`;
-                        }).join(', ');
-                        return payments.length > 0 ? (
-                          <div className="flex flex-wrap items-center gap-4">
-                            <div aria-label="Biểu đồ tròn cơ cấu doanh thu theo phương thức thanh toán" className="h-32 w-32 shrink-0 rounded-full" style={{ background: `conic-gradient(${gradient})` }} />
-                            <div className="min-w-40 flex-1 space-y-2">
-                              {payments.map((item, index) => (
-                                <div key={item.paymentMethod} className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
-                                  <span className="flex items-center gap-2"><i className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: REPORT_COLORS[index % REPORT_COLORS.length] }} />{item.paymentMethod || 'Chưa xác định'}</span>
-                                  <span>{(paymentTotal ? Number(item.revenue || 0) / paymentTotal * 100 : 0).toFixed(1)}% · {Number(item.revenue || 0).toLocaleString('vi-VN')}đ</span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        ) : <p className="text-[10px] text-slate-400">Chưa có dữ liệu thanh toán.</p>;
-                      })()}
-                    </div>
-
-                    <div className="rounded-xl border border-cyan-950 bg-[#111a2e] p-4">
-                      <h3 className="mb-3 font-bold text-cyan-300">Tổng quan</h3>
-                      <div className="space-y-2 text-[10px] text-slate-300">
-                        <div className="flex items-center justify-between rounded-lg border border-cyan-900 bg-[#0c1424] px-3 py-2">
-                          <span>Doanh thu ngày gần nhất</span>
-                          <strong className="text-cyan-300">{(stats.revenueByDay?.at(-1)?.revenue || 0).toLocaleString('vi-VN')}đ</strong>
-                        </div>
-                        <div className="flex items-center justify-between rounded-lg border border-cyan-900 bg-[#0c1424] px-3 py-2">
-                          <span>Đơn chờ xử lý</span>
-                          <strong className="text-amber-300">{stats.pendingOrders || 0}</strong>
-                        </div>
-                        <div className="flex items-center justify-between rounded-lg border border-cyan-900 bg-[#0c1424] px-3 py-2">
-                          <span>Đơn hủy / thất bại</span>
-                          <strong className="text-rose-300">{stats.cancelledOrders || 0}</strong>
-                        </div>
-                        <div className="flex items-center justify-between rounded-lg border border-cyan-900 bg-[#0c1424] px-3 py-2">
-                          <span>Khoảng thời gian</span>
-                          <strong className="text-white">{new Date(stats.periodStart).toLocaleDateString('vi-VN')} - {new Date(stats.periodEnd).toLocaleDateString('vi-VN')}</strong>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="grid gap-4 lg:grid-cols-2">
-                    <div className="overflow-hidden rounded-xl border border-cyan-950 bg-[#111a2e]">
-                      <h3 className="border-b border-cyan-950 p-4 font-bold text-cyan-300">Top 10 linh kiện bán chạy nhất</h3>
-                      {(stats.topSellingComponents || []).length > 0 ? (
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-left text-[10px]">
-                            <thead className="bg-[#0c1424] text-slate-400"><tr><th className="px-3 py-2">#</th><th className="px-3 py-2">Linh kiện</th><th className="px-3 py-2">Danh mục</th><th className="px-3 py-2">SL</th><th className="px-3 py-2">Doanh thu</th></tr></thead>
-                            <tbody>{stats.topSellingComponents.map((item, index) => (
-                              <tr key={item.productId} className="border-t border-cyan-950 text-slate-300">
-                                <td className="px-3 py-2 font-bold text-cyan-300">{index + 1}</td>
-                                <td className="px-3 py-2">{item.productName}</td>
-                                <td className="px-3 py-2">{item.categoryName}</td>
-                                <td className="px-3 py-2">{item.unitsSold}</td>
-                                <td className="px-3 py-2">{Number(item.revenue || 0).toLocaleString('vi-VN')}đ</td>
-                              </tr>
-                            ))}</tbody>
-                          </table>
-                        </div>
-                      ) : <p className="p-4 text-[10px] text-slate-400">Chưa có dữ liệu bán hàng trong kỳ.</p>}
-                    </div>
-
-                    <div className="rounded-xl border border-cyan-950 bg-[#111a2e] p-4">
-                      <h3 className="mb-4 font-bold text-cyan-300">Xu hướng cấu hình PC được lưu</h3>
-                      {(stats.pcBuildTrends || []).length > 0 ? (
-                        <div className="space-y-3">
-                          {stats.pcBuildTrends.map((item, index) => {
-                            const maxBuilds = Math.max(...stats.pcBuildTrends.map(build => build.configurations), 1);
-                            const barWidth = Math.max(5, Number(item.configurations || 0) / maxBuilds * 100);
-                            return (
-                              <div key={item.purpose}>
-                                <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-slate-300">
-                                  <span>{REPORT_PURPOSE_LABELS[item.purpose] || item.purpose}</span>
-                                  <span>{item.configurations} cấu hình · {Number(item.averageConfigurationPrice || 0).toLocaleString('vi-VN')}đ TB</span>
-                                </div>
-                                <div className="h-2 rounded-full bg-slate-800">
-                                  <div className="h-2 rounded-full" style={{ width: `${barWidth}%`, backgroundColor: REPORT_COLORS[index % REPORT_COLORS.length] }} />
-                                </div>
-                                <p className="mt-1 text-[9px] text-slate-500">Tương thích: {item.compatibleConfigurations}/{item.configurations}</p>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : <p className="text-[10px] text-slate-400">Chưa có cấu hình PC được lưu trong kỳ này.</p>}
-                    </div>
-                  </div>
-                </div>
-              )}
+                  <AdminReportDashboard
+                    stats={stats}
+                    categories={categories}
+                    statsPreset={statsPreset}
+                    statsFromDate={statsFromDate}
+                    statsToDate={statsToDate}
+                    statsCategoryId={statsCategoryId}
+                    reportExporting={reportExporting}
+                    onPresetChange={setRevenuePreset}
+                    onFromDateChange={value => {
+                      setStatsPreset('custom');
+                      setStatsFromDate(value);
+                    }}
+                    onToDateChange={value => {
+                      setStatsPreset('custom');
+                      setStatsToDate(value);
+                    }}
+                    onCategoryChange={setStatsCategoryId}
+                    onApply={() => loadTab('stats')}
+                    onExport={handleExportRevenueReport}
+                    onPreviewDocument={(orderId, documentType) => setDocumentOrder({ orderId, documentType })}
+                  />
+                )}
 
               {tab === 'order-requests' && (
                 <section className="space-y-3">
@@ -1728,6 +1499,11 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           <span className="font-bold text-cyan-400">{o.orderCode}</span>
                           <span className="text-slate-500 ml-2">{o.receiverName} • {o.totalAmount?.toLocaleString('vi-VN')}đ</span>
                           <span className="ml-2 px-2 py-0.5 rounded bg-cyan-950 text-cyan-300 text-[10px]">{ORDER_STATUS_LABELS[o.status] || o.status}</span>
+                          {o.status === 'Completed' && o.paymentMethod === 'COD' && (
+                            <span className="ml-2 rounded bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                              {o.isPaid ? 'Đã đối soát COD' : 'Chờ đối soát COD'}
+                            </span>
+                          )}
                         </div>
                         <div className="flex gap-1">
                           {(o.status === 'Pending'
@@ -1735,7 +1511,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                             : o.status === 'Confirmed'
                               ? ['Shipping']
                               : o.status === 'Shipping'
-                                ? ['Completed', 'DeliveryFailed']
+                                ? ['DeliveryFailed']
                                 : []).map(st => (
                             <button
                               key={st}
@@ -1748,11 +1524,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                                 ? (confirmingOrderId === o.id ? 'Đang kiểm kho...' : 'Xác nhận đơn hàng')
                                 : st === 'Shipping'
                                   ? 'Bàn giao vận chuyển'
-                                  : st === 'Completed'
-                                    ? 'Giao thành công'
-                                    : st === 'DeliveryFailed'
-                                      ? 'Giao thất bại · Hoàn kho'
-                                      : 'Hủy đơn'}
+                                  : 'Giao thất bại · Hoàn kho'}
                             </button>
                           ))}
                           {(o.status === 'Confirmed' || o.status === 'Shipping') && (
@@ -1779,6 +1551,9 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                                 {history.changedByName && ` · ${history.changedByName}`}
                                 {history.carrier && ` · ${history.carrier}`}
                                 {history.trackingNumber && ` · ${history.trackingNumber}`}
+                                {deliveryConfirmationLabels[history.deliveryConfirmationSource] && (
+                                  <p className="mt-0.5">Nguồn xác nhận: {deliveryConfirmationLabels[history.deliveryConfirmationSource]}</p>
+                                )}
                                 {history.note && <p className="mt-0.5">Ghi chú: {history.note}</p>}
                               </li>
                             ))}
@@ -2429,7 +2204,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           <label className="text-[10px] text-slate-400">Vai trò
                             <select
                               value={selectedAccount.role}
-                              disabled={selectedAccount.id === currentUserId || selectedAccount.isProtectedAdmin || accountActionLoading}
+                              disabled={selectedAccount.id === currentUser?.id || selectedAccount.isProtectedAdmin || accountActionLoading}
                               onChange={event => handleAccountRoleChange(selectedAccount, event.target.value)}
                               className="mt-1 block rounded border border-cyan-900 bg-[#0c1424] px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
                             >
@@ -2441,7 +2216,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           </label>
                           <button
                             type="button"
-                            disabled={selectedAccount.id === currentUserId || selectedAccount.isProtectedAdmin || accountActionLoading}
+                            disabled={selectedAccount.id === currentUser?.id || selectedAccount.isProtectedAdmin || accountActionLoading}
                             onClick={() => handleAccountStatusToggle(selectedAccount)}
                             className={`rounded border px-3 py-2 text-[10px] font-bold disabled:opacity-50 ${selectedAccount.isActive ? 'border-rose-800 bg-rose-950 text-rose-200' : 'border-emerald-800 bg-emerald-950 text-emerald-200'}`}
                           >
@@ -2449,7 +2224,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           </button>
                           <button
                             type="button"
-                            disabled={selectedAccount.id === currentUserId || selectedAccount.isProtectedAdmin || accountActionLoading}
+                            disabled={selectedAccount.id === currentUser?.id || selectedAccount.isProtectedAdmin || accountActionLoading}
                             onClick={() => handleResetAccountPassword(selectedAccount)}
                             className="flex items-center gap-1 rounded border border-amber-700 bg-amber-950 px-3 py-2 text-[10px] font-bold text-amber-200 disabled:opacity-50"
                           >
@@ -2457,7 +2232,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                           </button>
                         </div>
                       </div>
-                      {selectedAccount.id === currentUserId && <p className="mt-3 rounded-lg border border-amber-800 bg-amber-950/50 p-2 text-[10px] text-amber-200">Không thể đổi vai trò, khóa hoặc đặt lại mật khẩu của Admin đang đăng nhập.</p>}
+                      {selectedAccount.id === currentUser?.id && <p className="mt-3 rounded-lg border border-amber-800 bg-amber-950/50 p-2 text-[10px] text-amber-200">Không thể đổi vai trò, khóa hoặc đặt lại mật khẩu của Admin đang đăng nhập.</p>}
                       {selectedAccount.isProtectedAdmin && <p className="mt-3 rounded-lg border border-amber-800 bg-amber-950/50 p-2 text-[10px] text-amber-200">Tài khoản Admin bảo vệ: quyền Admin không thể thay đổi; các thao tác đổi vai trò, khóa và đặt lại mật khẩu đều bị khóa.</p>}
                     </article>
                   )}
@@ -2473,7 +2248,7 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                               <span className="font-bold text-white">{account.fullName}</span>
                               <span className={`rounded px-2 py-0.5 text-[10px] font-bold ${account.role === 'Admin' ? 'bg-violet-950 text-violet-300' : account.role === 'Manager' ? 'bg-amber-950 text-amber-300' : account.role === 'Staff' ? 'bg-cyan-950 text-cyan-300' : 'bg-slate-800 text-slate-300'}`}>{account.role}</span>
                               <span className={`text-[10px] ${account.isActive ? 'text-emerald-400' : 'text-rose-400'}`}>{account.isActive ? 'Đang hoạt động' : 'Đang khóa'}</span>
-                              {account.id === currentUserId && <span className="rounded bg-amber-950 px-2 py-0.5 text-[9px] text-amber-200">Tài khoản hiện tại</span>}
+                              {account.id === currentUser?.id && <span className="rounded bg-amber-950 px-2 py-0.5 text-[9px] text-amber-200">Tài khoản hiện tại</span>}
                             </div>
                             <p className="mt-1 text-[11px] text-slate-400">{account.email} · {account.phoneNumber || 'Chưa có số điện thoại'}</p>
                           </div>
@@ -2735,27 +2510,178 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
                 </section>
               )}
 
-              {tab === 'faqs' && <FaqAdminSection refreshKey={sectionRevision} />}
-
               {tab === 'settings' && (
-                <SettingsWorkspace
-                  systemConfiguration={systemConfiguration}
-                  updateField={updateSystemConfigurationField}
-                  status={systemConfigurationStatus}
-                  health={configurationHealth}
-                  action={configurationAction}
-                  onTestDatabase={handleTestSystemDatabase}
-                  onTestLegacyAi={handleTestSystemAi}
-                  onCancel={handleCancelSystemConfiguration}
-                  onSaveSystem={handleSaveSystemConfiguration}
-                  legacySettings={settings.filter(setting => setting.key !== 'system.ai.api-key' && setting.key !== 'system.ai.model')}
-                  onChangeLegacy={(index, value) => {
-                    const updated = [...settings];
-                    updated[index] = { ...settings[index], value };
-                    setSettings(updated);
-                  }}
-                  onSaveLegacy={handleSaveSettings}
-                />
+                <div className="space-y-5">
+                  <section className="rounded-2xl border border-cyan-900 bg-[#0a1220] p-4 sm:p-5">
+                    <div className="mb-4 flex items-center gap-3">
+                      <Database className="h-5 w-5 text-cyan-300" />
+                      <div>
+                        <h3 className="font-bold text-white">Kết nối PostgreSQL</h3>
+                        <p className="text-[11px] text-slate-400">
+                          {systemConfigurationStatus?.databaseManaged
+                            ? 'PostgreSQL được cấu hình bằng biến môi trường triển khai.'
+                            : 'Thông tin bí mật được mã hóa; để trống mật khẩu để giữ mật khẩu đã lưu.'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {[
+                        ['Host', 'host', 'text'],
+                        ['Port', 'port', 'number'],
+                        ['Tên database', 'database', 'text'],
+                        ['Username', 'username', 'text'],
+                        ['Mật khẩu', 'password', 'password'],
+                      ].map(([label, field, type]) => (
+                        <label key={field} className="space-y-1 text-xs font-semibold text-slate-300">
+                          <span>{label}</span>
+                          <input
+                            type={type}
+                            disabled={systemConfigurationStatus?.databaseManaged}
+                            min={type === 'number' ? 1 : undefined}
+                            max={type === 'number' ? 65535 : undefined}
+                            value={systemConfiguration.database[field]}
+                            onChange={event => updateSystemConfigurationField(
+                              'database',
+                              field,
+                              type === 'number' ? Number(event.target.value) : event.target.value,
+                            )}
+                            placeholder={field === 'password' && systemConfigurationStatus?.databasePasswordConfigured ? 'Đã lưu (để trống để giữ nguyên)' : ''}
+                            className="w-full rounded-lg border border-cyan-950 bg-[#111a2e] px-3 py-2 text-sm text-white outline-none focus:border-cyan-500"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    {systemConfigurationStatus?.databaseConnectionChangePendingRestart && (
+                      <p className="mt-3 rounded-lg border border-amber-800 bg-amber-950/30 p-3 text-xs text-amber-200">
+                        Thay đổi database đang chờ áp dụng. Cần khởi động lại API; kết nối hiện tại vẫn đang hoạt động.
+                      </p>
+                    )}
+                    {configurationHealth.database && (
+                      <p className={`mt-3 rounded-lg border p-3 text-xs ${healthStatusClass(configurationHealth.database)}`}>
+                        {configurationHealth.database.message}
+                        {configurationHealth.database.latencyMs != null && ` (${Math.round(configurationHealth.database.latencyMs)} ms)`}
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleTestSystemDatabase}
+                      disabled={Boolean(configurationAction)}
+                      className="mt-4 rounded-lg border border-cyan-700 px-4 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-950 disabled:opacity-50"
+                    >
+                      {configurationAction === 'database' ? 'Đang kiểm tra...' : 'Kiểm tra kết nối database'}
+                    </button>
+                  </section>
+
+                  <section className="rounded-2xl border border-cyan-900 bg-[#0a1220] p-4 sm:p-5">
+                    <div className="mb-4 flex items-center gap-3">
+                      <KeyRound className="h-5 w-5 text-cyan-300" />
+                      <div>
+                        <h3 className="font-bold text-white">Nhà cung cấp AI và tham số RAG</h3>
+                        <p className="text-[11px] text-slate-400">API Key không được trả về giao diện; nhập key mới nếu muốn thay key đã lưu.</p>
+                      </div>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      <label className="space-y-1 text-xs font-semibold text-slate-300 sm:col-span-2">
+                        <span>LLM API Key {systemConfigurationStatus?.aiApiKeyConfigured ? '(đã cấu hình)' : '(chưa cấu hình)'}</span>
+                        <input
+                          type="password"
+                          autoComplete="new-password"
+                          value={systemConfiguration.ai.apiKey}
+                          onChange={event => updateSystemConfigurationField('ai', 'apiKey', event.target.value)}
+                          placeholder={systemConfigurationStatus?.aiApiKeyConfigured ? 'Để trống để giữ key đã lưu' : 'Nhập API Key'}
+                          className="w-full rounded-lg border border-cyan-950 bg-[#111a2e] px-3 py-2 text-sm text-white outline-none focus:border-cyan-500"
+                        />
+                      </label>
+                      {[
+                        ['Model', 'model', 'text', undefined, undefined],
+                        ['Temperature', 'temperature', 'number', 0, 2],
+                        ['Số token tối đa', 'maxTokens', 'number', 1, 8192],
+                        ['RAG Top-K', 'ragTopK', 'number', 1, 100],
+                        ['RAG Threshold', 'ragThreshold', 'number', 0, 1],
+                      ].map(([label, field, type, min, max]) => (
+                        <label key={field} className="space-y-1 text-xs font-semibold text-slate-300">
+                          <span>{label}</span>
+                          <input
+                            type={type}
+                            min={min}
+                            max={max}
+                            step={field === 'temperature' || field === 'ragThreshold' ? 0.05 : 1}
+                            value={systemConfiguration.ai[field]}
+                            onChange={event => updateSystemConfigurationField(
+                              'ai',
+                              field,
+                              type === 'number' ? Number(event.target.value) : event.target.value,
+                            )}
+                            className="w-full rounded-lg border border-cyan-950 bg-[#111a2e] px-3 py-2 text-sm text-white outline-none focus:border-cyan-500"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    {configurationHealth.ai && (
+                      <p className={`mt-3 rounded-lg border p-3 text-xs ${healthStatusClass(configurationHealth.ai)}`}>
+                        {configurationHealth.ai.message}
+                        {configurationHealth.ai.latencyMs != null && ` (${Math.round(configurationHealth.ai.latencyMs)} ms)`}
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleTestSystemAi}
+                      disabled={Boolean(configurationAction)}
+                      className="mt-4 rounded-lg border border-cyan-700 px-4 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-950 disabled:opacity-50"
+                    >
+                      {configurationAction === 'ai' ? 'Đang kiểm tra...' : 'Kiểm tra API AI'}
+                    </button>
+                    <p className="mt-3 text-[10px] leading-relaxed text-slate-500">
+                      Các tham số RAG được lưu để cấu hình truy xuất; thao tác lưu áp dụng ngay cho tư vấn AI, còn đổi database cần khởi động lại API.
+                    </p>
+                  </section>
+
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={handleCancelSystemConfiguration}
+                      disabled={Boolean(configurationAction)}
+                      className="rounded-lg border border-slate-700 px-4 py-2 text-xs font-bold text-slate-300 disabled:opacity-50"
+                    >
+                      Hủy thay đổi
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveSystemConfiguration}
+                      disabled={Boolean(configurationAction)}
+                      className="flex items-center gap-2 rounded-lg bg-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
+                    >
+                      {configurationAction === 'save' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                      Lưu cấu hình hệ thống
+                    </button>
+                  </div>
+
+                  {settings.length > 0 && (
+                    <details className="rounded-xl border border-cyan-950 p-4">
+                      <summary className="cursor-pointer text-sm font-bold text-slate-300">Cấu hình phụ</summary>
+                      <div className="mt-4 space-y-3">
+                        {settings.map((setting, index) => (
+                          <div key={setting.key} className="flex items-center gap-3">
+                            <label htmlFor={`legacy-setting-${index}`} className="w-32 break-all text-xs font-bold text-slate-400">{setting.key}</label>
+                            <input
+                              id={`legacy-setting-${index}`}
+                              value={setting.value}
+                              onChange={event => {
+                                const updated = [...settings];
+                                updated[index] = { ...setting, value: event.target.value };
+                                setSettings(updated);
+                              }}
+                              className="flex-1 rounded border border-cyan-950 bg-[#111a2e] px-3 py-1.5 text-sm"
+                            />
+                          </div>
+                        ))}
+                        <button onClick={handleSaveSettings} className="flex items-center gap-2 rounded-xl bg-cyan-400 px-4 py-2 font-bold text-slate-950">
+                          <Save className="h-4 w-4" /> Lưu cấu hình phụ
+                        </button>
+                      </div>
+                    </details>
+                  )}
+                </div>
               )}
 
               {tab === 'backup' && (
@@ -2891,17 +2817,6 @@ export default function AdminPanel({ onClose, staffName = 'Nhân viên', current
               )}
             </>
           )}
-        </div>
-      </main>
-    </div>
-    {documentOrder && (
-      <OrderDocumentPreview
-        orderId={documentOrder.orderId}
-        documentType={documentOrder.documentType}
-        staffName={staffName}
-        onClose={() => setDocumentOrder(null)}
-      />
-    )}
-  </div>
+    </WorkspaceLayout>
   );
 }

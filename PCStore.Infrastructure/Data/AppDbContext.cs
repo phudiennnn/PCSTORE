@@ -16,6 +16,7 @@ public class AppDbContext : DbContext
     public DbSet<TechnicalSpec> TechnicalSpecs => Set<TechnicalSpec>();
     public DbSet<PcBuild> PcBuilds => Set<PcBuild>();
     public DbSet<PcBuildItem> PcBuildItems => Set<PcBuildItem>();
+    public DbSet<CartItem> CartItems => Set<CartItem>();
     public DbSet<Order> Orders => Set<Order>();
     public DbSet<OrderDetail> OrderDetails => Set<OrderDetail>();
     public DbSet<OrderStatusHistory> OrderStatusHistories => Set<OrderStatusHistory>();
@@ -25,13 +26,18 @@ public class AppDbContext : DbContext
     public DbSet<SystemSetting> SystemSettings => Set<SystemSetting>();
     public DbSet<Voucher> Vouchers => Set<Voucher>();
     public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
-    public DbSet<AiProviderSetting> AiProviderSettings => Set<AiProviderSetting>();
-    public DbSet<AiRequestLog> AiRequestLogs => Set<AiRequestLog>();
-    public DbSet<Faq> Faqs => Set<Faq>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+
+        modelBuilder.Entity<CartItem>(b =>
+        {
+            b.ToTable("CartItems", table => table.HasCheckConstraint("CK_CartItems_Quantity", "\"Quantity\" > 0"));
+            b.HasKey(item => new { item.UserId, item.ProductId });
+            b.HasOne<User>().WithMany().HasForeignKey(item => item.UserId).OnDelete(DeleteBehavior.Cascade);
+            b.HasOne(item => item.Product).WithMany().HasForeignKey(item => item.ProductId).OnDelete(DeleteBehavior.Cascade);
+        });
 
         // 1. User
         modelBuilder.Entity<User>(b =>
@@ -184,6 +190,7 @@ public class AppDbContext : DbContext
         modelBuilder.Entity<OrderStatusHistory>(b =>
         {
             b.HasKey(h => h.Id);
+            b.Property(h => h.DeliveryConfirmationSource).HasMaxLength(30);
             b.Property(h => h.Status).HasConversion<string>();
             b.Property(h => h.TrackingNumber).HasMaxLength(100);
             b.Property(h => h.Carrier).HasMaxLength(100);
@@ -240,45 +247,6 @@ public class AppDbContext : DbContext
             b.HasKey(s => s.Id);
             b.HasIndex(s => s.Key).IsUnique();
             b.Property(s => s.Key).IsRequired().HasMaxLength(100);
-        });
-
-        modelBuilder.Entity<AiProviderSetting>(b =>
-        {
-            b.ToTable("AiProviderSettings");
-            b.HasKey(setting => setting.Id);
-            b.Property(setting => setting.ProviderName).IsRequired().HasMaxLength(20);
-            b.Property(setting => setting.BaseUrl).IsRequired().HasMaxLength(300);
-            b.Property(setting => setting.ModelName).IsRequired().HasMaxLength(120);
-            b.Property(setting => setting.FallbackModelNames).IsRequired().HasDefaultValue("[]");
-            b.Property(setting => setting.ApiVersion).HasMaxLength(30);
-            b.Property(setting => setting.KeepAlive).HasMaxLength(20);
-            b.Property(setting => setting.Temperature).HasPrecision(4, 2);
-            b.Property(setting => setting.IsEnabled).HasDefaultValue(true);
-            b.Property(setting => setting.IsMaintenanceMode).HasDefaultValue(false);
-            b.HasIndex(setting => setting.ProviderName).IsUnique();
-        });
-
-        modelBuilder.Entity<AiRequestLog>(b =>
-        {
-            b.ToTable("AiRequestLog");
-            b.HasKey(log => log.Id);
-            b.Property(log => log.Provider).IsRequired().HasMaxLength(20);
-            b.Property(log => log.Intent).IsRequired().HasMaxLength(40);
-            b.Property(log => log.FailoverReason).HasMaxLength(300);
-            b.Property(log => log.FaqHit).HasDefaultValue(false);
-            b.HasIndex(log => log.CreatedAt);
-        });
-
-        modelBuilder.Entity<Faq>(faq =>
-        {
-            faq.ToTable("Faq");
-            faq.HasKey(item => item.Id);
-            faq.Property(item => item.Category).IsRequired().HasMaxLength(80);
-            faq.Property(item => item.Question).IsRequired().HasMaxLength(300);
-            faq.Property(item => item.Answer).IsRequired().HasMaxLength(2000);
-            faq.Property(item => item.Keywords).IsRequired().HasMaxLength(800);
-            faq.Property(item => item.IsActive).HasDefaultValue(true);
-            faq.HasIndex(item => new { item.Category, item.IsActive });
         });
     }
 }

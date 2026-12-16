@@ -12,5 +12,6 @@ public class OrderStatusHistory
     public string? TrackingNumber { get; set; }
     public string? Carrier { get; set; }
     public string? ChangedByName { get; set; }
+    public string? DeliveryConfirmationSource { get; set; }
     public string? Note { get; set; }
 }

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using Npgsql;
+using PCStore.Infrastructure.Migrations;
 
 namespace PCStore.API.Services;
 
@@ -207,6 +208,13 @@ public sealed class DatabaseBackupService
             "--dbname", GetLibpqConnectionString(),
             backupPath,
         ], cancellationToken);
+
+        // A backup predating the cart feature must be usable without restarting the API.
+        await using var connection = new NpgsqlConnection(_connectionProvider.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        var keySchema = _connectionProvider.IsManaged ? "\n" + HostedDataProtectionContext.CreateTableSql : string.Empty;
+        await using var migration = new NpgsqlCommand(CustomerCartMigration.Sql + "\n" + DeliveryConfirmationMigration.Sql + keySchema, connection);
+        await migration.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private async Task ResetSchemasAsync(CancellationToken cancellationToken)

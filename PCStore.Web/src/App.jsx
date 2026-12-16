@@ -5,12 +5,28 @@ import {
   Monitor, Zap, Trash2, Plus, AlertCircle, CheckCircle2, X,
   HardDrive, Fan, Box, Loader2, User, MapPin, AlertTriangle, Settings, Eye, EyeOff, Compass, PhoneCall, CreditCard, Flame, Check, BarChart2, Scale, Minus, ClipboardList, BriefcaseBusiness
 } from 'lucide-react';
-import { productService, authService, aiService, pcBuildService, orderService, getApiErrorMessage } from './services/api';
+import { productService, authService, aiService, pcBuildService, orderService, cartService, getApiErrorMessage } from './services/api';
 import OrderLookupModal from './components/OrderLookupModal';
 import OrderHistoryPanel from './components/OrderHistoryPanel';
 import StaffPanel from './components/StaffPanel';
 import AdminPanel from './components/AdminPanel';
 import AIChatBox from './components/AIChatBox';
+import ProductGallery from './components/ProductGallery';
+import ProductReviews from './components/ProductReviews';
+import { buildLineTotal, formatBuildPrice, sumBuildPrices } from './services/buildPricing';
+import useShopCart, { readCustomerCart } from './services/useShopCart';
+
+const emptyCheckoutForm = { receiverName: '', receiverPhone: '', email: '', shippingAddress: '' };
+const emptyProfileForm = { fullName: '', email: '', phoneNumber: '', address: '', role: '', status: '', createdAt: '', updatedAt: '' };
+const emptyProfilePassword = { currentPassword: '', newPassword: '', confirmPassword: '' };
+
+function readStoredUser() {
+  try {
+    return localStorage.getItem('pcstore_access_token') ? JSON.parse(localStorage.getItem('pcstore_user')) : null;
+  } catch {
+    return null;
+  }
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('home'); // 'home' | 'builder'
@@ -64,14 +80,15 @@ export default function App() {
   const rememberMe = true;
 
   const [isProfileOpen, setIsProfileOpen] = useState(false);
-  const [currentUser, setCurrentUser] = useState(() => {
-    try {
-      const saved = localStorage.getItem('pcstore_user');
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [currentUser, setCurrentUser] = useState(readStoredUser);
+  const accessToken = localStorage.getItem('pcstore_access_token');
+  useEffect(() => {
+    const syncSession = event => {
+      if (event.key === 'pcstore_user' || event.key === 'pcstore_access_token') setCurrentUser(readStoredUser());
+    };
+    window.addEventListener('storage', syncSession);
+    return () => window.removeEventListener('storage', syncSession);
+  }, []);
   const [permissionState, setPermissionState] = useState({ userId: null, permissions: [] });
   const currentUserId = currentUser?.id;
   const currentUserRole = currentUser?.role;
@@ -92,21 +109,15 @@ export default function App() {
       });
     return () => { active = false; };
   }, [currentUserId, currentUserRole]);
-  const [cartItems, setCartItems] = useState(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem('pcstore_cart') || '[]');
-      return Array.isArray(saved) ? saved : [];
-    } catch {
-      return [];
-    }
-  });
+  const cart = useShopCart(currentUser, accessToken);
+  const { items: cartItems } = cart;
+  const cartPriceRefresh = useRef(null);
+  const refreshCartPrices = cart.refreshPrices;
+  useEffect(() => { cartPriceRefresh.current = refreshCartPrices; }, [refreshCartPrices]);
+  const [checkoutSession, setCheckoutSession] = useState(cart.session);
+  const buildActionPending = useRef(false);
   const [isCartOpen, setIsCartOpen] = useState(false);
-  const [checkoutForm, setCheckoutForm] = useState({
-    receiverName: currentUser?.fullName || '',
-    receiverPhone: currentUser?.phoneNumber || '',
-    email: currentUser?.email || '',
-    shippingAddress: currentUser?.address || '',
-  });
+  const [checkoutForm, setCheckoutForm] = useState(emptyCheckoutForm);
   const [voucherCode, setVoucherCode] = useState('');
   const [validatedVoucher, setValidatedVoucher] = useState(null);
   const [voucherError, setVoucherError] = useState('');
@@ -128,12 +139,32 @@ export default function App() {
   const [authSuccess, setAuthSuccess] = useState('');
 
   // Profile Form State
-  const [profileForm, setProfileForm] = useState({ fullName: '', email: '', phoneNumber: '', address: '', role: '', status: '', createdAt: '', updatedAt: '' });
+  const [profileForm, setProfileForm] = useState(emptyProfileForm);
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [profileSuccess, setProfileSuccess] = useState('');
-  const [profilePasswordForm, setProfilePasswordForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
+  const [profilePasswordForm, setProfilePasswordForm] = useState(emptyProfilePassword);
   const [profilePasswordLoading, setProfilePasswordLoading] = useState(false);
+
+  if (checkoutSession !== cart.session) {
+    setCheckoutSession(cart.session);
+    setIsCartOpen(false);
+    setCheckoutForm(emptyCheckoutForm);
+    setVoucherCode('');
+    setValidatedVoucher(null);
+    setVoucherError('');
+    setCheckoutError('');
+    setCheckoutLoading(false);
+    setOrderConfirmation(null);
+    setIsProfileOpen(false);
+    setIsOrderHistoryOpen(false);
+    setProfileForm(emptyProfileForm);
+    setProfilePasswordForm(emptyProfilePassword);
+    setProfileLoading(false);
+    setProfilePasswordLoading(false);
+    setProfileError('');
+    setProfileSuccess('');
+  }
 
   // Builder State
   const [selectedParts, setSelectedParts] = useState({});
@@ -150,9 +181,13 @@ export default function App() {
   // BUILD PC AI
   const [aiBudgetMillions, setAiBudgetMillions] = useState(25);
   const [aiPurpose, setAiPurpose] = useState('gaming');
-  const [aiSelectedCategories, setAiSelectedCategories] = useState(['CPU', 'Mainboard', 'RAM', 'GPU', 'SSD', 'PSU', 'Case']);
+  const [aiCategoryOverride, setAiCategoryOverride] = useState(null);
+  const aiSelectedCategories = aiCategoryOverride ?? [
+    'CPU', 'Mainboard', 'RAM', ...(aiPurpose === 'office' ? [] : ['GPU']), 'SSD', 'PSU', 'Case', 'Cooler',
+  ];
   const [aiNotes, setAiNotes] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiApplying, setAiApplying] = useState(false);
   const [aiError, setAiError] = useState('');
   const [aiRecommendation, setAiRecommendation] = useState(null);
   const [buildName, setBuildName] = useState('Cấu hình tự chọn');
@@ -161,10 +196,6 @@ export default function App() {
 
   // Tải danh sách sản phẩm từ backend API
   const [allProducts, setAllProducts] = useState([]);
-
-  useEffect(() => {
-    localStorage.setItem('pcstore_cart', JSON.stringify(cartItems));
-  }, [cartItems]);
 
   // Reset bộ lọc khi đổi danh mục
   const resetCategoryFilters = () => {
@@ -288,7 +319,7 @@ export default function App() {
         setAllProducts(arr);
       } catch {
         if (active) {
-          setApiError('Không thể kết nối đến Backend API (http://localhost:5170). Vui lòng kiểm tra lại dịch vụ Web API.');
+          setApiError('Không thể tải sản phẩm từ PCSTORE. Vui lòng thử lại sau.');
         }
       } finally {
         if (active) setLoading(false);
@@ -387,6 +418,7 @@ export default function App() {
 
     try {
       const data = await authService.getProfile(currentUser.id);
+      if (!cart.isCurrent()) return;
       setProfileForm(prev => ({
         ...prev,
         fullName: data.fullName || '',
@@ -416,13 +448,14 @@ export default function App() {
         phoneNumber: profileForm.phoneNumber,
         address: profileForm.address
       });
+      if (!cart.isCurrent()) return;
       setProfileSuccess(res.message || 'Cập nhật thông tin thành công!');
       setCurrentUser(prev => ({ ...prev, ...res.user }));
       localStorage.setItem('pcstore_user', JSON.stringify({ ...currentUser, ...res.user }));
     } catch (err) {
-      setProfileError(err.response?.data?.detail || err.response?.data?.message || 'Lỗi cập nhật hồ sơ.');
+      if (cart.isCurrent()) setProfileError(err.response?.data?.detail || err.response?.data?.message || 'Lỗi cập nhật hồ sơ.');
     } finally {
-      setProfileLoading(false);
+      if (cart.isCurrent()) setProfileLoading(false);
     }
   };
 
@@ -443,12 +476,13 @@ export default function App() {
     try {
       setProfilePasswordLoading(true);
       const result = await authService.changePassword(currentUser.id, profilePasswordForm);
-      setProfilePasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+      if (!cart.isCurrent()) return;
+      setProfilePasswordForm(emptyProfilePassword);
       setProfileSuccess(result.message || 'Đổi mật khẩu thành công.');
     } catch (err) {
-      setProfileError(err.response?.data?.message || 'Không thể đổi mật khẩu.');
+      if (cart.isCurrent()) setProfileError(err.response?.data?.message || 'Không thể đổi mật khẩu.');
     } finally {
-      setProfilePasswordLoading(false);
+      if (cart.isCurrent()) setProfilePasswordLoading(false);
     }
   };
 
@@ -518,10 +552,12 @@ export default function App() {
       try {
         setAuthLoading(true);
         const res = await authService.register(authForm);
+        if (localStorage.getItem('pcstore_access_token') !== accessToken) return;
         setAuthSuccess('Đăng ký tài khoản thành công!');
-        setCurrentUser(res.user);
-        if (rememberMe) localStorage.setItem('pcstore_user', JSON.stringify(res.user));
         if (res.accessToken) localStorage.setItem('pcstore_access_token', res.accessToken);
+        else localStorage.removeItem('pcstore_access_token');
+        if (rememberMe) localStorage.setItem('pcstore_user', JSON.stringify(res.user));
+        setCurrentUser(res.user);
 
         setTimeout(() => {
           setIsAuthOpen(false);
@@ -537,10 +573,12 @@ export default function App() {
       try {
         setAuthLoading(true);
         const res = await authService.login({ email: authForm.email, password: authForm.password });
+        if (localStorage.getItem('pcstore_access_token') !== accessToken) return;
         setAuthSuccess('Đăng nhập thành công!');
-        setCurrentUser(res.user);
-        if (rememberMe) localStorage.setItem('pcstore_user', JSON.stringify(res.user));
         if (res.accessToken) localStorage.setItem('pcstore_access_token', res.accessToken);
+        else localStorage.removeItem('pcstore_access_token');
+        if (rememberMe) localStorage.setItem('pcstore_user', JSON.stringify(res.user));
+        setCurrentUser(res.user);
 
         setTimeout(() => {
           setIsAuthOpen(false);
@@ -557,24 +595,27 @@ export default function App() {
 
   // Đăng xuất
   const handleLogout = async () => {
+    const previousToken = localStorage.getItem('pcstore_access_token');
+    localStorage.removeItem('pcstore_user');
+    localStorage.removeItem('pcstore_access_token');
+    setCurrentUser(null);
+    setIsProfileOpen(false);
+    setIsStaffPanelOpen(false);
+    setIsAdminPanelOpen(false);
+    setIsCatalogPanelOpen(false);
     try {
-      await authService.logout();
+      await authService.logout(previousToken);
     } catch (err) {
       console.warn('Lỗi logout:', err);
-    } finally {
-      localStorage.removeItem('pcstore_user');
-      localStorage.removeItem('pcstore_access_token');
-      setCurrentUser(null);
-      setIsProfileOpen(false);
-      setIsStaffPanelOpen(false);
-      setIsAdminPanelOpen(false);
-      setIsCatalogPanelOpen(false);
     }
   };
 
   // Thuật toán kiểm tra tính tương thích phần cứng
-  const totalPrice = Object.values(selectedParts).reduce((sum, item) => sum + (item?.price || 0), 0);
-  const cartSubtotal = cartItems.reduce((sum, item) => sum + (item.price || 0) * item.quantity, 0);
+  const totalPrice = sumBuildPrices(Object.values(selectedParts));
+  const cartSubtotal = sumBuildPrices(cartItems);
+  const activeVoucher = validatedVoucher?.code === voucherCode.trim().toUpperCase()
+    && validatedVoucher?.orderSubtotal === cartSubtotal ? validatedVoucher : null;
+  const cartTotal = activeVoucher?.totalAmount ?? cartSubtotal;
   const estimatedTdp = (selectedParts['CPU']?.tdpWattage || 0) + 
                        (selectedParts['GPU']?.tdpWattage || 0) + 
                        (selectedParts['RAM']?.tdpWattage || 10) + 50;
@@ -620,6 +661,7 @@ export default function App() {
   };
 
   const openCart = () => {
+    if (!cart.session.allowed || !cart.isCurrent()) return;
     setCheckoutForm({
       receiverName: currentUser?.fullName || '',
       receiverPhone: currentUser?.phoneNumber || '',
@@ -631,74 +673,130 @@ export default function App() {
     setIsCartOpen(true);
   };
 
-  const addToCart = (product, quantity = 1) => {
-    if (!product?.id) return;
-    if (product.stockQuantity <= 0) {
-      setCheckoutError('Sản phẩm hiện đã hết hàng.');
-      setIsCartOpen(true);
-      return;
-    }
-    setCartItems(currentItems => {
-      const existing = currentItems.find(item => item.id === product.id);
-      if (existing) {
-        return currentItems.map(item => item.id === product.id
-          ? { ...item, quantity: Math.min(item.quantity + quantity, item.stockQuantity || item.quantity + quantity) }
-          : item);
-      }
-      return [...currentItems, { ...product, quantity: Math.min(quantity, product.stockQuantity || quantity) }];
-    });
+  const clearCartQuote = () => {
     setValidatedVoucher(null);
     setVoucherError('');
     setOrderConfirmation(null);
+    setCheckoutError('');
   };
 
-  const addBuildToCart = () => {
+  const addProductsToCart = (products, quantity = 1) => cart.run(async ({ request, publish, isCurrent }) => {
+    const existing = new Map(cartItems.map(item => [item.id, item]));
+    for (const product of products) {
+      const nextQuantity = (existing.get(product.id)?.quantity || 0) + quantity;
+      if (nextQuantity > product.stockQuantity) {
+        throw new Error(`Số lượng của ${product.name} vượt tồn kho hiện tại.`);
+      }
+      existing.set(product.id, { ...product, quantity: nextQuantity });
+    }
+
+    const added = products.map(product => ({ productId: product.id, quantity }));
+    const nextItems = cart.session.guest
+      ? [...existing.values()]
+      : readCustomerCart(await cartService.add(added, request), cart.session.userId);
+    if (isCurrent()) {
+      publish(nextItems);
+      clearCartQuote();
+    }
+  });
+
+  const addToCart = async (product) => {
+    if (!cart.session.allowed || !product?.id) return;
+    try {
+      await addProductsToCart([product]);
+    } catch (error) {
+      if (!cart.isCurrent()) return;
+      openCart();
+      setCheckoutError(getApiErrorMessage(error, 'Không thể thêm sản phẩm vào giỏ hàng.'));
+    }
+  };
+
+  const addBuildToCart = async () => {
     const parts = Object.values(selectedParts);
     if (!parts.length || compatibilityErrors.length) return;
-    parts.forEach(part => addToCart(part));
-    openCart();
+    setBuildSaveMessage('');
+    try {
+      await applyBuild(parts, 'cart', false);
+    } catch (error) {
+      if (cart.isCurrent()) setBuildSaveMessage(getApiErrorMessage(error, 'Không thể thêm cấu hình vào giỏ hàng.'));
+    }
   };
 
-  const updateCartQuantity = (productId, quantity) => {
-    setCartItems(currentItems => currentItems
-      .map(item => item.id === productId ? { ...item, quantity } : item)
-      .filter(item => item.quantity > 0));
-    setValidatedVoucher(null);
-    setVoucherError('');
-    setOrderConfirmation(null);
+  const updateCartQuantity = async (productId, quantity) => {
+    try {
+      await cart.run(async ({ request, publish, isCurrent }) => {
+        const nextItems = cart.session.guest
+          ? cartItems.map(item => item.id === productId ? { ...item, quantity } : item).filter(item => item.quantity > 0)
+          : readCustomerCart(await cartService.setQuantity(productId, quantity, request), cart.session.userId);
+        if (isCurrent()) {
+          publish(nextItems);
+          clearCartQuote();
+        }
+      });
+    } catch (error) {
+      if (cart.isCurrent()) setCheckoutError(getApiErrorMessage(error, 'Không thể cập nhật số lượng.'));
+    }
   };
 
   const handleValidateVoucher = async () => {
-    setVoucherError('');
-    setValidatedVoucher(null);
     try {
-      const result = await orderService.validateVoucher(voucherCode.trim(), cartSubtotal);
-      setValidatedVoucher(result);
+      await cart.run(async ({ request, isCurrent }) => {
+        setVoucherError('');
+        setValidatedVoucher(null);
+        const result = await orderService.validateVoucher(voucherCode.trim(), cartSubtotal, request);
+        if (isCurrent()) setValidatedVoucher(result);
+      });
     } catch (error) {
-      setVoucherError(getApiErrorMessage(error, 'Không thể kiểm tra mã voucher.'));
+      if (cart.isCurrent()) setVoucherError(getApiErrorMessage(error, 'Không thể kiểm tra mã voucher.'));
     }
   };
 
   const handleCheckout = async event => {
     event.preventDefault();
-    setCheckoutError('');
-    setCheckoutLoading(true);
+    if (voucherCode.trim() && !activeVoucher) {
+      setCheckoutError('Hãy kiểm tra lại mã voucher hoặc xóa mã trước khi đặt đơn.');
+      return;
+    }
+
     try {
-      const result = await orderService.createOrder({
-        userId: currentUser?.id || null,
-        ...checkoutForm,
-        paymentMethod: 'COD',
-        voucherCode: validatedVoucher ? voucherCode.trim() : null,
-        items: cartItems.map(item => ({ productId: item.id, quantity: item.quantity })),
+      await cart.run(async ({ request, publish, isCurrent }) => {
+        setCheckoutError('');
+        setCheckoutLoading(true);
+        try {
+          const result = await orderService.createOrder({
+            ...checkoutForm,
+            paymentMethod: 'COD',
+            voucherCode: activeVoucher?.code ?? null,
+            expectedTotal: cartTotal,
+            items: cartItems.map(item => ({ productId: item.id, quantity: item.quantity })),
+          }, request);
+          if (!isCurrent()) return;
+          publish(cart.session.guest ? [] : readCustomerCart(result.cart, cart.session.userId));
+          setOrderConfirmation(result);
+          setCheckoutForm(emptyCheckoutForm);
+          setVoucherCode('');
+          setValidatedVoucher(null);
+        } catch (error) {
+          if (error.response?.status === 409 && isCurrent()) {
+            setValidatedVoucher(null);
+            if (cart.session.guest) {
+              const latest = await Promise.allSettled(cartItems.map(item => productService.getProductById(item.id)));
+              const prices = new Map(latest.flatMap(result => result.status === 'fulfilled'
+                ? [[result.value.id, result.value]]
+                : []));
+              publish(cartItems.map(item => prices.has(item.id) ? { ...item, ...prices.get(item.id), quantity: item.quantity } : item));
+            } else {
+              const latest = await cartService.get(request);
+              publish(readCustomerCart(latest, cart.session.userId));
+            }
+          }
+          throw error;
+        } finally {
+          if (isCurrent()) setCheckoutLoading(false);
+        }
       });
-      setOrderConfirmation(result);
-      setCartItems([]);
-      setVoucherCode('');
-      setValidatedVoucher(null);
     } catch (error) {
-      setCheckoutError(getApiErrorMessage(error, 'Không thể tạo đơn hàng.'));
-    } finally {
-      setCheckoutLoading(false);
+      if (cart.isCurrent()) setCheckoutError(getApiErrorMessage(error, 'Không thể tạo đơn hàng.'));
     }
   };
 
@@ -715,6 +813,7 @@ export default function App() {
     let active = true;
     let connection;
     const refreshInventoryProducts = async () => {
+      const updateCartPrices = cartPriceRefresh.current;
       try {
         const currentProducts = (await productService.getProducts(inventoryFiltersRef.current)).map(product => {
           try {
@@ -727,12 +826,7 @@ export default function App() {
         if (!active) return;
         const productsById = new Map(currentProducts.map(product => [product.id, product]));
         setAllProducts(currentProducts);
-        setCartItems(items => items.map(item => {
-          const latestProduct = productsById.get(item.id);
-          return latestProduct
-            ? { ...item, stockQuantity: latestProduct.stockQuantity, price: latestProduct.price, listPrice: latestProduct.listPrice }
-            : item;
-        }));
+        updateCartPrices?.(productsById);
         setSelectedParts(parts => Object.fromEntries(Object.entries(parts).map(([type, part]) => {
           const latestProduct = productsById.get(part.id);
           return [type, latestProduct ? { ...part, stockQuantity: latestProduct.stockQuantity, price: latestProduct.price } : part];
@@ -1002,7 +1096,7 @@ export default function App() {
     try {
       setAiLoading(true);
       const result = await aiService.recommendBuild({
-        budget: Number(aiBudgetMillions) * 1000000,
+        budget: Math.round(Number(aiBudgetMillions) * 1000000),
         purpose: aiPurpose,
         categoryTypes: aiSelectedCategories,
         notes: aiNotes.trim(),
@@ -1020,10 +1114,50 @@ export default function App() {
     }
   };
 
-  const handleUseAiBuild = () => {
+  const applyBuild = async (items, destination, fromQuote = true) => {
+    if (destination === 'cart' && !cart.session.allowed) throw new Error('Chức năng giỏ hàng dành cho khách mua hàng.');
+    if (buildActionPending.current) throw new Error('Đang kiểm tra cấu hình. Vui lòng thử lại sau.');
+    buildActionPending.current = true;
+    try {
+      const currentParts = await Promise.all(items.map(item => productService.getProductById(item.id)));
+      const unavailable = currentParts.find(part => part.stockQuantity < 1);
+      if (unavailable) throw new Error(`${unavailable.name} đã hết hàng. Vui lòng tạo lại cấu hình.`);
+      const priceChanged = currentParts.some((part, index) => part.price !== items[index].price);
+      if (priceChanged && fromQuote) {
+        throw new Error('Giá linh kiện vừa thay đổi. Vui lòng tạo lại cấu hình để lấy báo giá mới.');
+      }
+      if (priceChanged) {
+        setSelectedParts(Object.fromEntries(currentParts.map(part => [part.categoryType, part])));
+        throw new Error('Đã cập nhật giá linh kiện. Hãy kiểm tra tổng dự toán trước khi thêm vào giỏ hàng.');
+      }
+
+      if (destination === 'builder') {
+        setSelectedParts(Object.fromEntries(currentParts.map(part => [part.categoryType, part])));
+        setBuildSaveMessage('');
+        setActiveTab('builder');
+        window.scrollTo(0, 0);
+        return;
+      }
+
+      if (!cart.isCurrent()) return;
+      await addProductsToCart(currentParts);
+      if (cart.isCurrent()) openCart();
+    } finally {
+      buildActionPending.current = false;
+    }
+  };
+
+  const handleUseAiBuild = async () => {
     if (!aiRecommendation?.items) return;
-    setSelectedParts(Object.fromEntries(aiRecommendation.items.map(item => [item.categoryType, item])));
-    setActiveTab('builder');
+    setAiError('');
+    setAiApplying(true);
+    try {
+      await applyBuild(aiRecommendation.items, 'builder');
+    } catch (error) {
+      setAiError(getApiErrorMessage(error, 'Không thể dùng cấu hình này.'));
+    } finally {
+      setAiApplying(false);
+    }
   };
 
   const handleSaveBuild = async (parts = selectedParts, name = buildName, purpose = 'general') => {
@@ -1074,16 +1208,54 @@ export default function App() {
   const canAccessStaffWork = ['staff', 'manager', 'admin'].includes(userRole)
     && hasPermission('orders', 'view');
 
+  const updateWorkspaceUser = (updatedUser) => {
+    if (!cart.isCurrent()) return;
+    const nextUser = { ...currentUser, ...updatedUser };
+    setCurrentUser(nextUser);
+    localStorage.setItem('pcstore_user', JSON.stringify(nextUser));
+  };
+  const isAdminWorkspace = isAdminPanelOpen && userRole === 'admin';
+  const isManagerCatalog = isCatalogPanelOpen && userRole === 'manager' && hasPermission('catalog', 'view');
+
+  if (isAdminWorkspace || isManagerCatalog) {
+    return (
+      <AdminPanel
+        catalogOnly={isManagerCatalog}
+        staffName={currentUser.fullName || (isAdminWorkspace ? 'Quản trị viên' : 'Quản lý')}
+        currentUser={currentUser}
+        onUserUpdated={updateWorkspaceUser}
+        onLogout={handleLogout}
+        permissions={userPermissions}
+        isAdministrator={isAdminWorkspace}
+        onClose={async () => {
+          if (isManagerCatalog) {
+            setIsCatalogPanelOpen(false);
+            setIsStaffPanelOpen(true);
+          } else {
+            setIsAdminPanelOpen(false);
+          }
+          setProductRefresh(current => current + 1);
+          try {
+            const [categoryData, brandData] = await Promise.all([productService.getCategories(), productService.getBrands()]);
+            setCategories(categoryData);
+            setBrands(brandData);
+            setBrandFilter('ALL');
+            if (selectedCategoryTab !== 'ALL' && !categoryData.some(category => category.type === selectedCategoryTab))
+              setSelectedCategoryTab('ALL');
+          } catch (error) {
+            console.error('Không thể làm mới danh mục và thương hiệu:', error);
+          }
+        }}
+      />
+    );
+  }
+
   if (isStaffPanelOpen && canAccessStaffWork) {
     return (
       <StaffPanel
         staffName={currentUser.fullName || 'Nhân viên'}
         currentUser={currentUser}
-        onUserUpdated={(updatedUser) => {
-          const nextUser = { ...currentUser, ...updatedUser };
-          setCurrentUser(nextUser);
-          localStorage.setItem('pcstore_user', JSON.stringify(nextUser));
-        }}
+        onUserUpdated={updateWorkspaceUser}
         onLogout={handleLogout}
         canLookupCustomers={userRole === 'manager' && hasPermission('customers', 'view')}
         onManageCatalog={userRole === 'manager' && hasPermission('catalog', 'view') ? () => {
@@ -1216,6 +1388,7 @@ export default function App() {
                 let user = currentUser;
                 try {
                   const refreshedUser = await authService.getProfile(currentUser.id);
+                  if (!cart.isCurrent()) return;
                   user = { ...currentUser, ...refreshedUser };
                   setCurrentUser(user);
                   localStorage.setItem('pcstore_user', JSON.stringify(user));
@@ -1223,6 +1396,7 @@ export default function App() {
                   console.warn('Không thể làm mới vai trò tài khoản:', error);
                 }
 
+                if (!cart.isCurrent()) return;
                 const role = String(user.role || '').toLowerCase();
                 if (!['staff', 'manager', 'admin'].includes(role)) {
                   setAuthTab('signin');
@@ -1233,6 +1407,7 @@ export default function App() {
                 if (role !== 'admin') {
                   try {
                     const permissionResult = await authService.getPermissions();
+                    if (localStorage.getItem('pcstore_access_token') !== accessToken) return;
                     const permissions = permissionResult.permissions || [];
                     setPermissionState({ userId: user.id, permissions });
                     if (!permissions.some(permission => permission.module === 'orders'
@@ -1280,9 +1455,10 @@ export default function App() {
             </button>
 
             {/* Giỏ hàng cấu hình */}
+            {cart.session.allowed && (
             <button
               type="button"
-              onClick={openCart}
+              onClick={() => { openCart(); cart.reload(); }}
               className="flex flex-col items-center justify-center px-1.5 sm:px-2.5 py-1.5 rounded-xl cursor-pointer hover:bg-white/10 transition relative"
               aria-label={`Mở giỏ hàng, ${cartItems.reduce((count, item) => count + item.quantity, 0)} sản phẩm`}
             >
@@ -1298,6 +1474,7 @@ export default function App() {
                 Giỏ Hàng
               </span>
             </button>
+            )}
 
             {/* 5. Tài Khoản */}
             {currentUser ? (
@@ -1367,7 +1544,7 @@ export default function App() {
                 </div>
               </div>
               <p className="mt-5 inline-flex rounded-lg border border-emerald-300/30 bg-emerald-400/10 px-3 py-2 text-[11px] font-semibold text-emerald-100">
-                Tổng cấu hình không vượt quá 105% ngân sách.
+                Tổng cấu hình nằm trong ngân sách bạn nhập.
               </p>
             </div>
 
@@ -1380,14 +1557,14 @@ export default function App() {
                     type="number"
                     min="1"
                     max="500"
-                    step="0.5"
+                    step="any"
                     value={aiBudgetMillions}
                     onChange={event => setAiBudgetMillions(event.target.value)}
                     className="mt-2 w-full rounded-xl border border-slate-200 px-4 py-3 text-lg font-black text-slate-900 focus:outline-none focus:border-blue-500"
                     required
                   />
                   <span className="mt-1 block text-[10px] font-normal text-slate-400">
-                    Tối đa {(Number(aiBudgetMillions || 0) * 1.05).toLocaleString('vi-VN', { maximumFractionDigits: 2 })} triệu đồng
+                    Tối đa {Number(aiBudgetMillions || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })} triệu đồng
                   </span>
                 </label>
                 <label className="block text-xs font-bold text-slate-600">
@@ -1430,11 +1607,9 @@ export default function App() {
                         <input
                           type="checkbox"
                           checked={checked}
-                          onChange={() => setAiSelectedCategories(current =>
-                            checked
-                              ? current.filter(type => type !== category.type)
-                              : [...current, category.type]
-                          )}
+                            onChange={() => setAiCategoryOverride(checked
+                              ? aiSelectedCategories.filter(type => type !== category.type)
+                              : [...aiSelectedCategories, category.type])}
                           className="h-4 w-4 accent-blue-600"
                         />
                         <span className="text-slate-600">{renderIcon(category.type)}</span>
@@ -1471,8 +1646,8 @@ export default function App() {
                   </div>
                   <div className="sm:text-right">
                     <p className="text-[10px] font-bold uppercase text-slate-500">Tổng tiền</p>
-                    <p className="text-xl font-black text-red-600">{aiRecommendation.totalPrice.toLocaleString('vi-VN')} đ</p>
-                    <p className="text-[10px] text-slate-500">Tối đa {aiRecommendation.maxAllowedPrice.toLocaleString('vi-VN')} đ</p>
+                    <p className="text-xl font-black text-red-600">{formatBuildPrice(aiRecommendation.totalPrice)}</p>
+                    <p className="text-[10px] text-slate-500">Tối đa {formatBuildPrice(aiRecommendation.maxAllowedPrice)}</p>
                   </div>
                 </div>
                 <div className="divide-y divide-slate-100">
@@ -1483,10 +1658,10 @@ export default function App() {
                         <div className="min-w-0">
                           <p className="text-[10px] font-black uppercase text-blue-600">{item.categoryName}</p>
                           <p className="truncate text-xs font-bold text-slate-800">{item.name}</p>
-                          <p className="text-[10px] text-slate-500">{item.brand} · Còn hàng: {item.stockQuantity}</p>
+                          <p className="text-[10px] text-slate-500">SL {item.quantity ?? 1} · Còn hàng: {item.stockQuantity}</p>
                         </div>
                       </div>
-                      <p className="shrink-0 text-xs font-black text-slate-900">{item.price.toLocaleString('vi-VN')} đ</p>
+                      <p className="shrink-0 text-xs font-black text-slate-900">{formatBuildPrice(item.lineTotal ?? buildLineTotal(item.price, item.quantity))}</p>
                     </div>
                   ))}
                 </div>
@@ -1511,9 +1686,10 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleUseAiBuild}
-                      className="w-full rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-bold text-white transition hover:bg-blue-700 sm:w-auto"
+                      disabled={aiApplying}
+                      className="w-full rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-bold text-white transition hover:bg-blue-700 disabled:opacity-50 sm:w-auto"
                     >
-                      Dùng cấu hình này trong Xây Dựng PC
+                      {aiApplying ? 'Đang kiểm tra giá...' : 'Dùng cấu hình này trong Xây Dựng PC'}
                     </button>
                   </div>
                 </div>
@@ -2070,8 +2246,8 @@ export default function App() {
                           onClick={() => handleOpenDetail(p.id)}
                           className="w-full h-36 bg-slate-50 rounded-xl flex items-center justify-center p-2 relative cursor-pointer overflow-hidden border border-slate-100"
                         >
-                          {p.imageUrl && p.imageUrl.startsWith('http') ? (
-                            <img src={p.imageUrl} alt={p.name} className="h-28 object-contain group-hover:scale-105 transition" />
+                          {p.imageUrl ? (
+                            <img src={p.imageUrl} alt={p.name} loading="lazy" className="h-28 object-contain group-hover:scale-105 transition" />
                           ) : (
                             <div className="p-3 bg-white rounded-xl border border-slate-200 group-hover:scale-105 transition">
                               {renderIcon(p.categoryType)}
@@ -2129,7 +2305,8 @@ export default function App() {
                           
                           <button
                             onClick={() => addToCart(p)}
-                            className="py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] rounded-lg transition text-center"
+                            disabled={!cart.session.allowed || cart.loading || cart.busy}
+                            className="py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] rounded-lg transition text-center disabled:opacity-40"
                           >
                             Thêm giỏ
                           </button>
@@ -2290,7 +2467,7 @@ export default function App() {
                 <div className="border-t border-slate-100 pt-4 space-y-3">
                   <div className="flex justify-between items-baseline">
                     <span className="text-xs text-slate-500 font-bold uppercase">Tổng dự toán:</span>
-                    <span className="text-xl font-black text-red-600">{totalPrice.toLocaleString('vi-VN')} đ</span>
+                    <span className="text-xl font-black text-red-600">{formatBuildPrice(totalPrice)}</span>
                   </div>
 
                   <label className="block space-y-1">
@@ -2316,7 +2493,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={addBuildToCart}
-                    disabled={compatibilityErrors.length > 0 || totalPrice === 0}
+                    disabled={!cart.session.allowed || cart.loading || cart.busy || compatibilityErrors.length > 0 || totalPrice === 0}
                     className="w-full py-3 bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white font-black text-xs rounded-xl shadow-md uppercase tracking-wider transition"
                   >
                     Thêm cấu hình vào giỏ hàng
@@ -2330,7 +2507,7 @@ export default function App() {
         )}
       </main>
 
-      {isCartOpen && (
+      {isCartOpen && cart.session.allowed && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-3 backdrop-blur-sm">
           <section role="dialog" aria-modal="true" aria-labelledby="cart-title" className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl">
             <header className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3">
@@ -2343,7 +2520,15 @@ export default function App() {
               </button>
             </header>
 
-            {orderConfirmation ? (
+            {checkoutError && <p role="alert" className="mb-3 text-xs text-red-600">{checkoutError}</p>}
+            {cart.loading ? (
+              <p role="status" className="py-10 text-center text-sm text-slate-500">Đang tải giỏ hàng...</p>
+            ) : cart.error ? (
+              <div className="space-y-3 py-6 text-center text-sm">
+                <p role="alert" className="text-red-600">{cart.error}</p>
+                <button type="button" onClick={cart.reload} className="rounded-lg border border-slate-300 px-3 py-2">Thử lại</button>
+              </div>
+            ) : orderConfirmation ? (
               <div className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50 p-5 text-center">
                 <CheckCircle2 className="mx-auto h-10 w-10 text-emerald-600" />
                 <h3 className="text-lg font-black text-emerald-900">Đặt hàng thành công</h3>
@@ -2365,26 +2550,27 @@ export default function App() {
                       {item.imageUrl && <img src={item.imageUrl} alt="" className="h-14 w-14 rounded-lg bg-slate-50 object-contain" />}
                       <div className="min-w-0 flex-1">
                         <p className="line-clamp-2 text-xs font-bold text-slate-800">{item.name}</p>
-                        <p className="mt-1 text-xs font-black text-red-600">{Number(item.price || 0).toLocaleString('vi-VN')} đ</p>
+                        <p className="mt-1 text-[11px] text-slate-600">{formatBuildPrice(item.price)} × {item.quantity}</p>
+                        <p className="text-xs font-black text-red-600">{formatBuildPrice(buildLineTotal(item.price, item.quantity))}</p>
                         <div className="mt-2 flex items-center gap-2">
-                          <button type="button" onClick={() => updateCartQuantity(item.id, item.quantity - 1)} aria-label="Giảm số lượng" className="rounded border p-1 text-slate-600 hover:bg-slate-100"><Minus className="h-3 w-3" /></button>
+                          <button type="button" onClick={() => updateCartQuantity(item.id, item.quantity - 1)} disabled={cart.busy} aria-label="Giảm số lượng" className="rounded border p-1 text-slate-600 hover:bg-slate-100 disabled:opacity-40"><Minus className="h-3 w-3" /></button>
                           <span className="min-w-5 text-center text-xs font-bold">{item.quantity}</span>
-                          <button type="button" onClick={() => updateCartQuantity(item.id, Math.min(item.quantity + 1, item.stockQuantity || item.quantity + 1))} disabled={item.quantity >= item.stockQuantity} aria-label="Tăng số lượng" className="rounded border p-1 text-slate-600 hover:bg-slate-100 disabled:opacity-40"><Plus className="h-3 w-3" /></button>
+                          <button type="button" onClick={() => updateCartQuantity(item.id, item.quantity + 1)} disabled={cart.busy || item.quantity >= item.stockQuantity} aria-label="Tăng số lượng" className="rounded border p-1 text-slate-600 hover:bg-slate-100 disabled:opacity-40"><Plus className="h-3 w-3" /></button>
                           <span className="text-[10px] text-slate-400">Còn {item.stockQuantity} sản phẩm</span>
                         </div>
                       </div>
-                      <button type="button" onClick={() => updateCartQuantity(item.id, 0)} aria-label="Xóa sản phẩm" className="rounded p-2 text-red-500 hover:bg-red-50"><Trash2 className="h-4 w-4" /></button>
+                      <button type="button" onClick={() => updateCartQuantity(item.id, 0)} disabled={cart.busy} aria-label="Xóa sản phẩm" className="rounded p-2 text-red-500 hover:bg-red-50 disabled:opacity-40"><Trash2 className="h-4 w-4" /></button>
                     </article>
                   ))}
 
                   <div className="rounded-xl border border-slate-200 p-3">
                     <label htmlFor="cart-voucher" className="mb-2 block text-xs font-bold text-slate-700">Mã voucher</label>
                     <div className="flex gap-2">
-                      <input id="cart-voucher" value={voucherCode} onChange={event => { setVoucherCode(event.target.value); setValidatedVoucher(null); setVoucherError(''); }} maxLength={50} className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase" placeholder="Nhập mã voucher" />
-                      <button type="button" onClick={handleValidateVoucher} disabled={!voucherCode.trim() || cartSubtotal <= 0} className="rounded-lg bg-blue-700 px-3 py-2 text-xs font-bold text-white disabled:opacity-40">Áp dụng</button>
+                      <input id="cart-voucher" value={voucherCode} disabled={cart.busy} onChange={event => { setVoucherCode(event.target.value); setValidatedVoucher(null); setVoucherError(''); }} maxLength={50} className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase" placeholder="Nhập mã voucher" />
+                      <button type="button" onClick={handleValidateVoucher} disabled={cart.busy || !voucherCode.trim() || cartSubtotal <= 0} className="rounded-lg bg-blue-700 px-3 py-2 text-xs font-bold text-white disabled:opacity-40">Áp dụng</button>
                     </div>
                     {voucherError && <p role="alert" className="mt-2 text-xs text-red-600">{voucherError}</p>}
-                    {validatedVoucher && <p className="mt-2 text-xs font-semibold text-emerald-700">Đã áp dụng {validatedVoucher.code}, giảm {Number(validatedVoucher.discountAmount).toLocaleString('vi-VN')} đ.</p>}
+                    {activeVoucher && <p className="mt-2 text-xs font-semibold text-emerald-700">Đã áp dụng {activeVoucher.code}, giảm {formatBuildPrice(activeVoucher.discountAmount)}.</p>}
                   </div>
                 </div>
 
@@ -2403,13 +2589,12 @@ export default function App() {
                   ))}
 
                   <div className="space-y-1 border-t border-slate-200 pt-3 text-sm">
-                    <p className="flex justify-between text-slate-600"><span>Tạm tính</span><strong>{cartSubtotal.toLocaleString('vi-VN')} đ</strong></p>
-                    {validatedVoucher?.code === voucherCode.trim().toUpperCase() && <p className="flex justify-between text-emerald-700"><span>Voucher {validatedVoucher.code}</span><strong>-{Number(validatedVoucher.discountAmount).toLocaleString('vi-VN')} đ</strong></p>}
-                    <p className="flex justify-between text-base font-black text-slate-900"><span>Tổng tiền</span><strong>{Number(validatedVoucher?.code === voucherCode.trim().toUpperCase() ? validatedVoucher.totalAmount : cartSubtotal).toLocaleString('vi-VN')} đ</strong></p>
+                    <p className="flex justify-between text-slate-600"><span>Tạm tính</span><strong>{formatBuildPrice(cartSubtotal)}</strong></p>
+                    {activeVoucher && <p className="flex justify-between text-emerald-700"><span>Voucher {activeVoucher.code}</span><strong>-{formatBuildPrice(activeVoucher.discountAmount)}</strong></p>}
+                    <p className="flex justify-between text-base font-black text-slate-900"><span>Tổng tiền</span><strong>{formatBuildPrice(cartTotal)}</strong></p>
                     <p className="text-[11px] text-slate-500">Thanh toán khi nhận hàng (COD).</p>
                   </div>
-                  {checkoutError && <p role="alert" className="text-xs text-red-600">{checkoutError}</p>}
-                  <button type="submit" disabled={checkoutLoading || cartItems.length === 0} className="w-full rounded-xl bg-red-600 py-3 text-sm font-black text-white hover:bg-red-700 disabled:opacity-50">
+                  <button type="submit" disabled={cart.busy || checkoutLoading || cartItems.length === 0} className="w-full rounded-xl bg-red-600 py-3 text-sm font-black text-white hover:bg-red-700 disabled:opacity-50">
                     {checkoutLoading ? 'Đang tạo đơn hàng...' : 'Đặt hàng COD'}
                   </button>
                 </form>
@@ -2446,15 +2631,17 @@ export default function App() {
                   
                   {/* Cột trái: Ảnh và chính sách */}
                   <div className="md:col-span-6 space-y-4">
-                    <div className="w-full h-64 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-center p-4 relative">
-                      {selectedProduct.imageUrl && selectedProduct.imageUrl.startsWith('http') ? (
-                        <img src={selectedProduct.imageUrl} alt={selectedProduct.name} className="max-h-full object-contain" />
-                      ) : (
+                    <ProductGallery
+                      key={selectedProduct.id}
+                      images={selectedProduct.imageUrls}
+                      productName={selectedProduct.name}
+                      frameClassName="flex h-64 w-full items-center justify-center rounded-2xl border border-slate-200 bg-white p-4"
+                      fallback={
                         <div className="p-6 bg-white rounded-2xl border border-slate-200">
                           {renderIcon(selectedProduct.categoryType)}
                         </div>
-                      )}
-                    </div>
+                      }
+                    />
 
                     <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
                       <span className="font-bold text-slate-800 uppercase block text-[11px]">Chính sách bán hàng</span>
@@ -2473,6 +2660,10 @@ export default function App() {
                       <span className="text-[10px] font-bold text-blue-600 uppercase">{selectedProduct.brand}</span>
                       <h2 className="text-base font-black text-slate-900 leading-snug">{selectedProduct.name}</h2>
                       <p className="text-xs text-slate-500 mt-1">Mã sản phẩm: <strong className="text-slate-700">{selectedProduct.sku || 'PC' + selectedProduct.id}</strong></p>
+                      <button type="button" onClick={() => document.getElementById('product-reviews')?.scrollIntoView({ block: 'start' })}
+                        className="mt-2 text-xs font-bold text-blue-700 hover:underline">
+                        Xem đánh giá{selectedProduct.reviewCount > 0 ? ` (${selectedProduct.reviewCount})` : ''}
+                      </button>
                     </div>
 
                     <div className="bg-red-50 border border-red-200 p-3 rounded-xl">
@@ -2492,11 +2683,12 @@ export default function App() {
 
                     <div className="space-y-2">
                       <button 
+                        disabled={!cart.session.allowed || cart.loading || cart.busy}
                         onClick={() => {
                           addToCart(selectedProduct);
                           setIsDetailOpen(false);
                         }}
-                        className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition"
+                        className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition disabled:opacity-40"
                       >
                         Thêm sản phẩm vào giỏ hàng
                       </button>
@@ -2747,6 +2939,7 @@ export default function App() {
                     )}
                   </div>
                 </div>
+                <ProductReviews key={selectedProduct.id} productId={selectedProduct.id} />
               </div>
             )}
           </div>
@@ -3329,7 +3522,7 @@ export default function App() {
                       <th key={p.id} className={`p-4 text-center ${idx === 0 ? 'bg-blue-50' : idx === 1 ? 'bg-purple-50' : 'bg-emerald-50'}`}>
                         <div className="flex flex-col items-center gap-2">
                           <div className="w-16 h-16 bg-white rounded-xl border border-slate-200 flex items-center justify-center shadow-sm">
-                            {p.imageUrl?.startsWith('http')
+                            {p.imageUrl
                               ? <img src={p.imageUrl} alt={p.name} className="w-12 h-12 object-contain" />
                               : <div className="scale-150">{renderIcon(p.categoryType)}</div>
                             }
@@ -3548,7 +3741,7 @@ export default function App() {
         </div>
       </footer>
 
-      <AIChatBox />
+      <AIChatBox onApplyBuild={applyBuild} canAddToCart={cart.session.allowed && !cart.loading && !cart.busy} />
 
       {orderLookupCode && (
         <OrderLookupModal
@@ -3566,52 +3759,6 @@ export default function App() {
         <OrderHistoryPanel
           userId={currentUser.id}
           onClose={() => setIsOrderHistoryOpen(false)}
-        />
-      )}
-
-      {isAdminPanelOpen && userRole === 'admin' && (
-        <AdminPanel
-          staffName={currentUser.fullName || 'Quản trị viên'}
-          currentUserId={currentUser.id}
-          permissions={userPermissions}
-          isAdministrator={userRole === 'admin'}
-          onClose={async () => {
-            setIsAdminPanelOpen(false);
-            setProductRefresh(current => current + 1);
-            try {
-              const [categoryData, brandData] = await Promise.all([productService.getCategories(), productService.getBrands()]);
-              setCategories(categoryData);
-              setBrands(brandData);
-              setBrandFilter('ALL');
-              if (selectedCategoryTab !== 'ALL' && !categoryData.some(category => category.type === selectedCategoryTab))
-                setSelectedCategoryTab('ALL');
-            } catch (error) {
-              console.error('Không thể làm mới danh mục và thương hiệu:', error);
-            }
-          }}
-        />
-      )}
-
-      {isCatalogPanelOpen && userRole === 'manager' && (
-        <AdminPanel
-          catalogOnly
-          staffName={currentUser.fullName || 'Quản lý'}
-          permissions={userPermissions}
-          onClose={async () => {
-            setIsCatalogPanelOpen(false);
-            setIsStaffPanelOpen(true);
-            setProductRefresh(current => current + 1);
-            try {
-              const [categoryData, brandData] = await Promise.all([productService.getCategories(), productService.getBrands()]);
-              setCategories(categoryData);
-              setBrands(brandData);
-              setBrandFilter('ALL');
-              if (selectedCategoryTab !== 'ALL' && !categoryData.some(category => category.type === selectedCategoryTab))
-                setSelectedCategoryTab('ALL');
-            } catch (error) {
-              console.error('Không thể làm mới danh mục và thương hiệu:', error);
-            }
-          }}
         />
       )}
 

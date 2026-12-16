@@ -4,6 +4,7 @@ import {
   Plus, ShoppingBag
 } from 'lucide-react';
 import { productService } from '../services/api';
+import ProductGallery from './ProductGallery';
 
 const renderProductIcon = (type) => {
   switch (type) {
@@ -107,12 +108,14 @@ export default function ProductDetailModal({ productId, isOpen, onClose, onSelec
           ) : product ? (
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row gap-5">
-                <div className="w-full sm:w-44 h-44 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-center shrink-0">
-                  {product.imageUrl ? (
-                    <img src={product.imageUrl} alt={product.name} className="w-28 h-28 object-contain" />
-                  ) : (
-                    renderProductIcon(product.categoryType)
-                  )}
+                <div className="w-full shrink-0 sm:w-48">
+                  <ProductGallery
+                    key={product.id}
+                    images={product.imageUrls}
+                    productName={product.name}
+                    frameClassName="flex h-44 items-center justify-center rounded-2xl border border-slate-100 bg-white p-3"
+                    fallback={renderProductIcon(product.categoryType)}
+                  />
                 </div>
 
                 <div className="flex-1 space-y-3">
