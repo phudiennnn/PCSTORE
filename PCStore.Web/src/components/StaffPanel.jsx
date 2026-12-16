@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Package, Users, Headphones, Loader2, X, Printer, Eye, CheckCircle2, ClipboardList, Truck, Cpu, FolderTree, Search, CircleCheck, Wallet } from 'lucide-react';
 import { staffService, orderService, getApiErrorMessage } from '../services/api';
 import OrderDocumentPreview from './OrderDocumentPreview';
@@ -20,6 +20,7 @@ const TABS = [
 const CARRIERS = ['GHN', 'GHTK', 'Viettel Post', 'J&T Express', 'VNPost', 'Khác'];
 const ORDER_QUEUE_STATUS = { orders: 'Pending', warehouse: 'Confirmed', delivery: 'Shipping', cod: 'Completed' };
 const loadOrderQueue = tab => orderService.getAllOrders(ORDER_QUEUE_STATUS[tab], { pendingCod: tab === 'cod' || undefined });
+const requiresTabData = tab => Object.hasOwn(ORDER_QUEUE_STATUS, tab) || tab === 'support';
 const ORDER_STATUS_LABELS = {
   Pending: 'Chờ xử lý',
   Confirmed: 'Đã xác nhận / Đang đóng gói',
@@ -30,11 +31,9 @@ const ORDER_STATUS_LABELS = {
 };
 
 export default function StaffPanel({ onClose, staffName = 'Nhân viên', currentUser, onUserUpdated, onLogout, canLookupCustomers = false, onManageCatalog, permissions = [] }) {
-  const [tab, setTab] = useState('orders');
-  const [loading, setLoading] = useState(false);
-  const [orders, setOrders] = useState([]);
-  const [tickets, setTickets] = useState([]);
-  const [msg, setMsg] = useState('');
+  const [requestedTab, setRequestedTab] = useState('orders');
+  const [tabData, setTabData] = useState({});
+  const latestTabRequests = useRef({});
   const [documentOrder, setDocumentOrder] = useState(null);
   const [expandedOrderId, setExpandedOrderId] = useState(null);
   const [confirmingOrderId, setConfirmingOrderId] = useState(null);
@@ -49,16 +48,70 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
     && permissions.some(permission => permission.module === 'cod' && permission.action === 'update' && permission.isAllowed);
   const [orderSearch, setOrderSearch] = useState('');
 
-  const loadTab = async (t) => {
-    setLoading(true);
-    try {
-      if (Object.hasOwn(ORDER_QUEUE_STATUS, t)) setOrders(await loadOrderQueue(t));
-      if (t === 'support') setTickets(await staffService.getSupportTickets());
-    } catch (error) { setMsg(getApiErrorMessage(error, 'Không thể tải dữ liệu khu vực làm việc.')); }
-    finally { setLoading(false); }
+  const visibleTabs = TABS.filter(tabItem => {
+    if (tabItem.id === 'cod') return canReconcileCod;
+    if (tabItem.id === 'customers') return canLookupCustomers;
+    if (tabItem.id === 'support') return true;
+    const module = tabItem.id === 'compatibility' ? 'pcbuilder' : 'orders';
+    const action = tabItem.id === 'compatibility' ? 'create' : 'view';
+    return permissions.some(permission => permission.module === module
+      && permission.action === action
+      && permission.isAllowed);
+  });
+  const activeTab = visibleTabs.find(item => item.id === requestedTab) || visibleTabs[0];
+  const tab = activeTab.id;
+  const currentTabData = tabData[tab];
+  const loading = currentTabData?.loading ?? requiresTabData(tab);
+  const orders = Object.hasOwn(ORDER_QUEUE_STATUS, tab) ? currentTabData?.items ?? [] : [];
+  const tickets = tab === 'support' ? currentTabData?.items ?? [] : [];
+  const msg = currentTabData?.loadError || currentTabData?.message;
+  const updateTabData = useCallback((target, patch) => {
+    setTabData(current => ({
+      ...current,
+      [target]: {
+        ...current[target],
+        ...(typeof patch === 'function' ? patch(current[target]) : patch),
+      },
+    }));
+  }, []);
+  const setMsg = message => updateTabData(tab, { message });
+  const clearNotice = () => updateTabData(tab, { message: '', loadError: '' });
+
+  const removeOrder = (target, orderId) => {
+    updateTabData(target, data => ({
+      items: (data?.items ?? []).filter(order => order.id !== orderId),
+    }));
   };
 
-  useEffect(() => { const run = async () => { await loadTab(tab); }; run(); }, [tab]);
+  const loadTab = useCallback(async (target, { onErrorMessage } = {}) => {
+    if (!requiresTabData(target)) return;
+    const request = {};
+    latestTabRequests.current[target] = request;
+    try {
+      const items = target === 'support'
+        ? await staffService.getSupportTickets()
+        : await loadOrderQueue(target);
+      if (latestTabRequests.current[target] === request) {
+        updateTabData(target, { items, loading: false, loadError: '' });
+      }
+    } catch (error) {
+      if (latestTabRequests.current[target] === request) {
+        updateTabData(target, {
+          items: [],
+          loading: false,
+          loadError: onErrorMessage?.(error) || getApiErrorMessage(error, 'Không thể tải dữ liệu khu vực làm việc.'),
+        });
+      }
+    }
+  }, [updateTabData]);
+
+  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void loadTab(tab);
+    });
+    return () => { cancelled = true; };
+  }, [loadTab, tab]);
 
   useEffect(() => {
     if (!Object.hasOwn(ORDER_QUEUE_STATUS, tab)) return undefined;
@@ -68,27 +121,15 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
       try {
         const connected = await orderService.connectToNewOrderNotifications(async () => {
           if (!active || tab !== 'orders') return;
-          setMsg('Có đơn hàng mới cần xử lý.');
-          try {
-            setOrders(await orderService.getAllOrders('Pending'));
-          } catch {
-            setMsg('Có đơn hàng mới, nhưng không tải lại được danh sách.');
-          }
+          updateTabData(tab, { message: 'Có đơn hàng mới cần xử lý.' });
+          await loadTab(tab, { onErrorMessage: () => 'Có đơn hàng mới, nhưng không tải lại được danh sách.' });
         }, async () => {
           if (!active || tab === 'cod') return;
-          setMsg('Đơn hàng đã được xác nhận và chuyển vào hàng đợi xuất kho.');
-          try {
-            setOrders(await loadOrderQueue(tab));
-          } catch {
-            setMsg('Đơn đã xác nhận nhưng không tải lại được danh sách.');
-          }
+          updateTabData(tab, { message: 'Đơn hàng đã được xác nhận và chuyển vào hàng đợi xuất kho.' });
+          await loadTab(tab, { onErrorMessage: () => 'Đơn đã xác nhận nhưng không tải lại được danh sách.' });
         }, async () => {
           if (!active) return;
-          try {
-            setOrders(await loadOrderQueue(tab));
-          } catch {
-            setMsg('Đơn hàng đã đổi trạng thái nhưng không tải lại được danh sách.');
-          }
+          await loadTab(tab, { onErrorMessage: () => 'Đơn hàng đã đổi trạng thái nhưng không tải lại được danh sách.' });
         });
         if (!active) {
           await connected.stop();
@@ -96,7 +137,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
         }
         connection = connected;
       } catch {
-        if (active) setMsg('Không kết nối được thông báo đơn hàng realtime. Hãy làm mới danh sách để kiểm tra đơn mới.');
+        if (active) updateTabData(tab, { message: 'Không kết nối được thông báo đơn hàng realtime. Hãy làm mới danh sách để kiểm tra đơn mới.' });
       }
     };
     connect();
@@ -104,7 +145,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
       active = false;
       connection?.stop();
     };
-  }, [tab]);
+  }, [loadTab, tab, updateTabData]);
 
   const handleAcceptOrder = async (id) => {
     setConfirmingOrderId(id);
@@ -112,7 +153,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
     try {
       const result = await orderService.confirmOrder(id, staffName);
       confirmed = true;
-      setOrders(current => current.filter(order => order.id !== id));
+      removeOrder(tab, id);
       setMsg(result.emailWarning
         ? `Đã xác nhận đơn hàng. ${result.emailWarning}`
         : `Đã xác nhận đơn hàng; tồn kho đã được kiểm tra và đặt trước.${result.emailQueued ? ' Email thông báo đã được xếp hàng gửi.' : ''}`);
@@ -122,11 +163,9 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
       setConfirmingOrderId(null);
     }
     if (confirmed) {
-      try {
-        setOrders(await orderService.getAllOrders('Pending'));
-      } catch (error) {
-        setMsg(`Đã xác nhận đơn hàng, nhưng không tải lại được danh sách: ${getApiErrorMessage(error, 'lỗi tải dữ liệu')}`);
-      }
+      await loadTab(tab, {
+        onErrorMessage: error => `Đã xác nhận đơn hàng, nhưng không tải lại được danh sách: ${getApiErrorMessage(error, 'lỗi tải dữ liệu')}`,
+      });
     }
   };
 
@@ -154,7 +193,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
         return;
       }
       updated = true;
-      setOrders(current => current.filter(item => item.id !== order.id));
+      removeOrder(tab, order.id);
       setMsg(result.emailWarning
         ? `Đã cập nhật trạng thái. ${result.emailWarning}`
         : `Đã cập nhật trạng thái đơn ${order.orderCode}.${result.emailQueued ? ' Email thông báo đã được xếp hàng gửi.' : ''}`);
@@ -164,11 +203,9 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
       setUpdatingOrderId(null);
     }
     if (updated) {
-      try {
-        setOrders(await loadOrderQueue(tab));
-      } catch (error) {
-        setMsg(`Đã cập nhật trạng thái đơn ${order.orderCode}, nhưng không tải lại được danh sách: ${getApiErrorMessage(error, 'lỗi tải dữ liệu')}`);
-      }
+      await loadTab(tab, {
+        onErrorMessage: error => `Đã cập nhật trạng thái đơn ${order.orderCode}, nhưng không tải lại được danh sách: ${getApiErrorMessage(error, 'lỗi tải dữ liệu')}`,
+      });
     }
   };
 
@@ -178,8 +215,11 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
     setUpdatingOrderId(order.id);
     try {
       const result = await orderService.reconcileCod(order.id, Number(draft.codReceived), draft.codReference);
-      setOrders(current => current.filter(item => item.id !== order.id));
+      removeOrder(tab, order.id);
       setMsg(result.message);
+      void loadTab(tab, {
+        onErrorMessage: () => 'Đã đối soát COD, nhưng không tải lại được danh sách.',
+      });
     } catch (error) {
       setMsg(getApiErrorMessage(error, 'Không thể đối soát COD.'));
     } finally {
@@ -191,16 +231,18 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
     setDocumentOrder({ orderId, documentType });
   };
 
-  const visibleTabs = TABS.filter(tabItem => {
-    if (tabItem.id === 'cod') return canReconcileCod;
-    if (tabItem.id === 'customers') return canLookupCustomers;
-    if (tabItem.id === 'support') return true;
-    const module = tabItem.id === 'compatibility' ? 'pcbuilder' : 'orders';
-    const action = tabItem.id === 'compatibility' ? 'create' : 'view';
-    return permissions.some(permission => permission.module === module
-      && permission.action === action
-      && permission.isAllowed);
-  });
+  const handleTabChange = tabId => {
+    if (tabId === tab) {
+      setRequestedTab(tabId);
+      clearNotice();
+      setOrderSearch('');
+      return;
+    }
+    latestTabRequests.current[tabId] = null;
+    updateTabData(tabId, { items: [], message: '', loadError: '', loading: requiresTabData(tabId) });
+    setRequestedTab(tabId);
+    setOrderSearch('');
+  };
   const filteredOrders = orders.filter(order => {
     const query = orderSearch.trim().toLowerCase();
     return !query
@@ -210,7 +252,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
       || order.customerEmail?.toLowerCase().includes(query);
   });
   const orderValue = orders.reduce((total, order) => total + (Number(order.totalAmount) || 0), 0);
-  const activeTab = TABS.find(item => item.id === tab) || TABS[0];
+
 
   return (
     <WorkspaceLayout
@@ -222,11 +264,14 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
       tabs={visibleTabs}
       tab={tab}
       activeLabel={activeTab.label}
-      onTabChange={tabId => { setTab(tabId); setMsg(''); setOrderSearch(''); }}
-      onReload={() => loadTab(tab)}
+      onTabChange={handleTabChange}
+      onReload={() => {
+        if (requiresTabData(tab)) updateTabData(tab, { loading: true, loadError: '' });
+        void loadTab(tab);
+      }}
       loading={loading}
       sidebarActions={onManageCatalog && (
-        <button type="button" onClick={onManageCatalog} className="flex w-full items-center gap-2 rounded-2xl px-3 py-2.5 text-left text-[11px] font-bold text-slate-600 transition hover:bg-blue-50 hover:text-blue-700">
+        <button type="button" onClick={onManageCatalog} className="flex w-full items-center gap-2 rounded-2xl px-3 py-2.5 text-left text-[11px] font-bold text-slate-600 transition hover:bg-brand-50 hover:text-brand-700">
           <FolderTree className="h-4 w-4" /> Sản phẩm & danh mục
         </button>
       )}
@@ -241,10 +286,10 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
     >
             {Object.hasOwn(ORDER_QUEUE_STATUS, tab) && (
               <div className="mb-5 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-                <div className="rounded-3xl border border-blue-100 bg-gradient-to-br from-blue-50 to-white p-4 shadow-[0_10px_24px_rgba(59,130,246,0.08)]">
+                <div className="rounded-3xl border border-brand-100 bg-gradient-to-br from-brand-50 to-white p-4 shadow-[0_10px_24px_rgba(206,16,37,0.08)]">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-black uppercase tracking-[0.16em] text-slate-500">Đang trong danh sách</span>
-                    <span className="rounded-xl bg-blue-600 p-2.5 text-white shadow-sm"><Package className="h-4 w-4" /></span>
+                    <span className="rounded-xl bg-brand-600 p-2.5 text-white shadow-sm"><Package className="h-4 w-4" /></span>
                   </div>
                   <p className="mt-3 text-3xl font-black tracking-tight text-slate-900">{orders.length}</p>
                   <p className="mt-1 text-[10px] text-slate-500">{tab === 'orders' ? 'đơn chờ xác nhận' : tab === 'warehouse' ? 'đơn chờ xuất kho' : tab === 'cod' ? 'đơn chờ đối soát' : 'đơn đang giao'}</p>
@@ -269,20 +314,20 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
             )}
 
             {msg && (
-              <div role="status" className="mb-4 flex items-start justify-between gap-3 rounded-2xl border border-blue-100 bg-blue-50 px-4 py-3 text-xs font-medium text-blue-800 shadow-sm">
+              <div role="status" className="mb-4 flex items-start justify-between gap-3 rounded-2xl border border-brand-100 bg-brand-50 px-4 py-3 text-xs font-medium text-brand-800 shadow-sm">
                 <span>{msg}</span>
-                <button type="button" onClick={() => setMsg('')} aria-label="Đóng thông báo" className="shrink-0 text-blue-500 hover:text-blue-800"><X className="h-4 w-4" /></button>
+                <button type="button" onClick={clearNotice} aria-label="Đóng thông báo" className="shrink-0 text-brand-500 hover:text-brand-800"><X className="h-4 w-4" /></button>
               </div>
             )}
             {Object.hasOwn(ORDER_QUEUE_STATUS, tab) && (
-              <label className="mb-4 flex items-center gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-[0_8px_20px_rgba(148,163,184,0.08)] ring-0 transition focus-within:border-blue-300 focus-within:ring-2 focus-within:ring-blue-100">
+              <label className="mb-4 flex items-center gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-[0_8px_20px_rgba(148,163,184,0.08)] ring-0 transition focus-within:border-brand-300 focus-within:ring-2 focus-within:ring-brand-100">
                 <Search className="h-4 w-4 shrink-0 text-slate-400" />
                 <input value={orderSearch} onChange={event => setOrderSearch(event.target.value)} placeholder="Tìm mã đơn, tên, SĐT hoặc email..." className="w-full bg-transparent text-xs text-slate-800 outline-none placeholder:text-slate-400" />
-                {orderSearch && <button type="button" onClick={() => setOrderSearch('')} className="text-[10px] font-bold text-blue-600">Xóa</button>}
+                {orderSearch && <button type="button" onClick={() => setOrderSearch('')} className="text-[10px] font-bold text-brand-600">Xóa</button>}
               </label>
             )}
           {loading ? (
-            <div className="rounded-3xl border border-slate-200 bg-white/90 py-16 text-center shadow-[0_12px_30px_rgba(148,163,184,0.08)]"><Loader2 className="mx-auto h-7 w-7 animate-spin text-blue-600" /><p className="mt-3 text-xs font-semibold text-slate-500">Đang tải dữ liệu...</p></div>
+            <div className="rounded-3xl border border-slate-200 bg-white/90 py-16 text-center shadow-[0_12px_30px_rgba(148,163,184,0.08)]"><Loader2 className="mx-auto h-7 w-7 animate-spin text-brand-600" /><p className="mt-3 text-xs font-semibold text-slate-500">Đang tải dữ liệu...</p></div>
           ) : (
             <>
               {Object.hasOwn(ORDER_QUEUE_STATUS, tab) && (
@@ -297,13 +342,13 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
                   }</p><p className="mt-1 text-xs text-slate-400">Danh sách sẽ tự cập nhật khi có thay đổi.</p></div>
                     : filteredOrders.length === 0 ? <div className="rounded-3xl border border-dashed border-slate-300 bg-white/80 px-4 py-12 text-center text-xs text-slate-500 shadow-[0_12px_28px_rgba(148,163,184,0.06)]">Không tìm thấy đơn hàng phù hợp với “{orderSearch}”.</div>
                       : filteredOrders.map(o => (
-                    <div key={o.id} className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-[0_12px_30px_rgba(15,23,42,0.04)] transition hover:border-blue-200 hover:shadow-[0_18px_36px_rgba(59,130,246,0.08)] sm:p-0">
-                      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 bg-gradient-to-r from-slate-50 via-white to-blue-50 px-4 py-3 sm:px-5">
+                    <div key={o.id} className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-[0_12px_30px_rgba(15,23,42,0.04)] transition hover:border-brand-200 hover:shadow-[0_18px_36px_rgba(206,16,37,0.08)] sm:p-0">
+                      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 bg-gradient-to-r from-slate-50 via-white to-brand-50 px-4 py-3 sm:px-5">
                         <div className="flex min-w-0 items-center gap-3">
-                          <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-blue-100 text-blue-700"><Package className="h-4 w-4" /></span>
+                          <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-brand-100 text-brand-700"><Package className="h-4 w-4" /></span>
                           <div className="min-w-0">
                             <p className="text-[10px] font-black uppercase tracking-[0.18em] text-slate-400">Mã đơn</p>
-                            <span className="block text-base font-black text-blue-700">{o.orderCode}</span>
+                            <span className="block text-base font-black text-brand-700">{o.orderCode}</span>
                           </div>
                         </div>
                         <span className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-[10px] font-bold text-amber-700">{ORDER_STATUS_LABELS[o.status] || o.status}</span>
@@ -413,7 +458,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
                               value={statusDrafts[o.id]?.carrier || ''}
                               onChange={event => setDraftValue(o.id, 'carrier', event.target.value)}
                               aria-label={`Đơn vị vận chuyển đơn ${o.orderCode}`}
-                              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-blue-400"
+                              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-brand-400"
                             >
                               <option value="">Chọn đơn vị vận chuyển *</option>
                               {CARRIERS.map(carrier => <option key={carrier} value={carrier}>{carrier}</option>)}
@@ -424,20 +469,20 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
                               maxLength={100}
                               placeholder="Mã vận đơn *"
                               aria-label={`Mã vận đơn đơn ${o.orderCode}`}
-                              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-blue-400"
+                              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-brand-400"
                             />
                             <input
                               value={statusDrafts[o.id]?.note || ''}
                               onChange={event => setDraftValue(o.id, 'note', event.target.value)}
                               maxLength={500}
                               placeholder="Ghi chú (không bắt buộc)"
-                              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-blue-400 sm:col-span-2"
+                              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-brand-400 sm:col-span-2"
                             />
                             <div className="flex gap-2 sm:col-span-2">
                               <button
                                 onClick={() => handleUpdateOrderStatus(o, 'Shipping')}
                                 disabled={updatingOrderId === o.id || !statusDrafts[o.id]?.carrier || !statusDrafts[o.id]?.trackingNumber?.trim()}
-                                className="rounded-xl bg-blue-600 px-3 py-2 text-[11px] font-bold text-white transition hover:bg-blue-700 disabled:opacity-50"
+                                className="rounded-xl bg-brand-600 px-3 py-2 text-[11px] font-bold text-white transition hover:bg-brand-700 disabled:opacity-50"
                               >
                                 {updatingOrderId === o.id ? 'Đang cập nhật...' : 'Bàn giao vận chuyển'}
                               </button>
@@ -454,7 +499,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
                       )}
                       {tab === 'delivery' && (
                         <div className="border-t border-slate-100 bg-slate-50/70 px-4 py-4 sm:px-5">
-                          <p className="text-[11px] font-bold text-blue-700">
+                          <p className="text-[11px] font-bold text-brand-700">
                             {[...(o.statusHistory || [])].reverse().find(entry => entry.status === 'Shipping')?.carrier || 'Đơn vị vận chuyển'}
                             {' · Mã vận đơn: '}
                             {[...(o.statusHistory || [])].reverse().find(entry => entry.status === 'Shipping')?.trackingNumber || '—'}
@@ -484,7 +529,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
                               placeholder={statusDrafts[o.id]?.deliveryConfirmationSource === 'CustomerConfirmation'
                                 ? 'Thời điểm và kênh người nhận xác nhận (bắt buộc)'
                                 : 'Ghi chú cập nhật (không bắt buộc)'}
-                              className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-blue-400"
+                              className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-800 outline-none focus:border-brand-400"
                             />
                           )}
                           <div className="mt-2 flex flex-wrap gap-2">
@@ -525,7 +570,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
                               className="mt-1 block w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-normal" />
                           </label>
                           <button type="submit" disabled={updatingOrderId === o.id || !statusDrafts[o.id]?.codReference?.trim() || !statusDrafts[o.id]?.codReceived}
-                            className="rounded-xl bg-blue-700 px-3 py-2 text-xs font-bold text-white hover:bg-blue-800 disabled:opacity-50">
+                            className="rounded-xl bg-brand-700 px-3 py-2 text-xs font-bold text-white hover:bg-brand-800 disabled:opacity-50">
                             Xác nhận đã nhận COD
                           </button>
                         </form>
@@ -543,6 +588,7 @@ export default function StaffPanel({ onClose, staffName = 'Nhân viên', current
 
               {tab === 'support' && (
                 <div className="space-y-3">
+                  {!loading && !msg && tickets.length === 0 && <p role="status">Chưa có yêu cầu hỗ trợ.</p>}
                   {tickets.map(t => (
                     <div key={t.id} className="flex items-center justify-between gap-3 rounded-3xl border border-slate-200 bg-white p-4 shadow-[0_10px_24px_rgba(148,163,184,0.08)]">
                       <div>

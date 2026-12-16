@@ -8,7 +8,7 @@ import ProductGallery from './ProductGallery';
 
 const renderProductIcon = (type) => {
   switch (type) {
-    case 'CPU': return <Cpu className="w-10 h-10 text-indigo-600" />;
+    case 'CPU': return <Cpu className="w-10 h-10 text-brand-600" />;
     case 'Mainboard': return <Layers className="w-10 h-10 text-cyan-600" />;
     case 'RAM': return <HardDrive className="w-10 h-10 text-emerald-600" />;
     case 'GPU': return <Monitor className="w-10 h-10 text-green-600" />;
@@ -16,7 +16,7 @@ const renderProductIcon = (type) => {
     case 'PSU': return <Zap className="w-10 h-10 text-amber-500" />;
     case 'Case': return <Box className="w-10 h-10 text-slate-700" />;
     case 'Cooler': return <Fan className="w-10 h-10 text-sky-500" />;
-    default: return <Cpu className="w-10 h-10 text-indigo-600" />;
+    default: return <Cpu className="w-10 h-10 text-brand-600" />;
   }
 };
 
@@ -86,7 +86,7 @@ export default function ProductDetailModal({ productId, isOpen, onClose, onSelec
       <div className="bg-white border border-slate-200 rounded-3xl max-w-2xl w-full max-h-[90vh] overflow-hidden shadow-2xl flex flex-col">
         <div className="p-4 border-b border-slate-100 flex justify-between items-center bg-slate-50">
           <div>
-            <p className="text-[11px] font-bold text-indigo-600 uppercase">Chi tiết sản phẩm</p>
+            <p className="text-[11px] font-bold text-brand-600 uppercase">Chi tiết sản phẩm</p>
             <h3 className="text-sm font-black text-slate-900">Thông số kỹ thuật từ PostgreSQL</h3>
           </div>
           <button onClick={onClose} className="p-1.5 hover:bg-slate-200 rounded-xl text-slate-500">
@@ -97,7 +97,7 @@ export default function ProductDetailModal({ productId, isOpen, onClose, onSelec
         <div className="p-5 overflow-y-auto flex-1">
           {loading ? (
             <div className="flex flex-col items-center justify-center py-16 space-y-3">
-              <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
+              <Loader2 className="w-8 h-8 text-brand-600 animate-spin" />
               <p className="text-xs font-semibold text-slate-500">Đang tải chi tiết sản phẩm...</p>
             </div>
           ) : error ? (
@@ -123,7 +123,7 @@ export default function ProductDetailModal({ productId, isOpen, onClose, onSelec
                     <span className="text-[10px] font-bold text-slate-600 bg-white border border-slate-200 px-2 py-0.5 rounded-md">
                       {product.brand}
                     </span>
-                    <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md uppercase">
+                    <span className="text-[10px] font-bold text-brand-700 bg-brand-50 px-2 py-0.5 rounded-md uppercase">
                       {product.categoryType}
                     </span>
                   </div>
@@ -133,7 +133,7 @@ export default function ProductDetailModal({ productId, isOpen, onClose, onSelec
 
                   <div className="flex items-end gap-3">
                     <div>
-                      <p className="text-xl font-black text-indigo-600">
+                      <p className="text-xl font-black text-brand-600">
                         {product.price?.toLocaleString('vi-VN')} đ
                       </p>
                       {product.listPrice > product.price && (
@@ -173,7 +173,7 @@ export default function ProductDetailModal({ productId, isOpen, onClose, onSelec
                 onSelectToBuild?.(product);
                 onClose?.();
               }}
-              className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl transition flex items-center justify-center gap-2"
+              className="flex-1 py-2.5 bg-brand-600 hover:bg-brand-700 text-white font-bold text-xs rounded-xl transition flex items-center justify-center gap-2"
             >
               <Plus className="w-4 h-4" />
               Thêm vào dàn PC

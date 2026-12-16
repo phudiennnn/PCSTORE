@@ -12,15 +12,22 @@ const apiClient = axios.create({
 });
 
 apiClient.interceptors.request.use(config => {
-    const accessToken = config.sessionToken === undefined ? localStorage.getItem('pcstore_access_token') : config.sessionToken;
-    if (accessToken) config.headers.Authorization = `Bearer ${accessToken}`;
+    let accessToken = config.sessionToken;
+    if (accessToken === undefined) {
+        // A request must not pick up another account's session on a later tick.
+        try { accessToken = localStorage.getItem('pcstore_access_token'); } catch { accessToken = null; }
+    }
+    if (accessToken) config.headers.set('Authorization', `Bearer ${accessToken}`);
+    else if (config.sessionToken === null) config.headers.delete('Authorization');
     return config;
-});
+}, undefined, { synchronous: true });
 
 export const getApiErrorMessage = (error, fallback) => {
     if (!error?.response) {
+        if (['ECONNABORTED', 'ETIMEDOUT'].includes(error?.code))
+            return 'Yêu cầu đã hết thời gian chờ. Vui lòng kiểm tra kết nối và thử lại.';
         return error?.code === 'ERR_NETWORK'
-            ? 'Không kết nối được API. Hãy kiểm tra dịch vụ backend.'
+            ? 'Không thể kết nối với cửa hàng. Vui lòng kiểm tra mạng và thử lại.'
             : error?.message || fallback;
     }
 
@@ -29,16 +36,16 @@ export const getApiErrorMessage = (error, fallback) => {
     if (typeof detail === 'string' && detail.trim()) return detail;
     if (status === 401) return 'Phiên đăng nhập đã hết hạn hoặc chưa xác thực. Vui lòng đăng nhập lại.';
     if (status === 403) return 'Tài khoản của bạn không có quyền thực hiện chức năng này.';
-    if (status === 404) return 'Không tìm thấy API xử lý đơn. Hãy khởi động lại backend để nạp phiên bản mới.';
+    if (status === 404) return 'Không tìm thấy dữ liệu yêu cầu.';
     return `${fallback} (HTTP ${status}).`;
 };
 
 export const authService = {
-    register: async (userData) => (await apiClient.post('/auth/register', userData)).data,
-    login: async (credentials) => (await apiClient.post('/auth/login', credentials)).data,
-    logout: async (sessionToken) => (await apiClient.post('/auth/logout', null, { sessionToken })).data,
-    requestPasswordReset: async (data) => (await apiClient.post('/auth/password-reset/request', data)).data,
-    resetPassword: async (data) => (await apiClient.post('/auth/password-reset/confirm', data)).data,
+    register: async (userData) => (await apiClient.post('/auth/register', userData, { sessionToken: null })).data,
+    login: async (credentials) => (await apiClient.post('/auth/login', credentials, { sessionToken: null })).data,
+    logout: async (sessionToken) => (await apiClient.post('/auth/logout', null, { sessionToken: sessionToken ?? null })).data,
+    requestPasswordReset: async (data) => (await apiClient.post('/auth/password-reset/request', data, { sessionToken: null })).data,
+    resetPassword: async (data) => (await apiClient.post('/auth/password-reset/confirm', data, { sessionToken: null })).data,
     getPermissions: async () => (await apiClient.get('/auth/permissions')).data,
     getProfile: async (userId) => (await apiClient.get(`/users/profile/${userId}`)).data,
     updateProfile: async (userId, data) => (await apiClient.put(`/users/profile/${userId}`, data)).data,
@@ -46,7 +53,7 @@ export const authService = {
 };
 
 export const productService = {
-    getProducts: async (filters = {}) => {
+    getProducts: async (filters = {}, signal) => {
         const { searchTerm, categoryType, minPrice, maxPrice, sortBy } = filters;
         const params = {};
         if (searchTerm) params.searchTerm = searchTerm;
@@ -54,7 +61,7 @@ export const productService = {
         if (minPrice !== undefined && minPrice !== '') params.minPrice = minPrice;
         if (maxPrice !== undefined && maxPrice !== '') params.maxPrice = maxPrice;
         if (sortBy) params.sortBy = sortBy;
-        return (await apiClient.get('/products', { params })).data.map(withProductImages);
+        return (await apiClient.get('/products', { params, signal })).data.map(withProductImages);
     },
     getCategories: async () => (await apiClient.get('/products/categories')).data,
     getBrands: async () => (await apiClient.get('/products/brands')).data,
@@ -86,7 +93,7 @@ export const orderService = {
     getOrderActionRequest: async (orderId, requestId) =>
         (await apiClient.get(`/orders/${orderId}/requests/${requestId}`)).data,
     lookupOrder: async (orderCode, receiverPhone) =>
-        (await apiClient.get('/orders/lookup', { params: { orderCode, receiverPhone } })).data,
+        (await apiClient.post('/orders/lookup', { orderCode, receiverPhone }, { sessionToken: null })).data,
     getOrderById: async (id) => (await apiClient.get(`/orders/${id}`)).data,
     getAllOrders: async (status, { pendingCod } = {}) => (await apiClient.get('/orders', { params: { status, pendingCod } })).data,
     getOrderActionRequests: async (status = 'Pending') =>
@@ -102,7 +109,7 @@ export const orderService = {
         (await apiClient.post(`/orders/${id}/documents/print`, { documentType, changedByName })).data,
     connectToNewOrderNotifications: async (onNewOrder, onOrderConfirmed, onOrderStatusUpdated, onInventoryUpdated, onOrderActionRequested) => {
         const connection = new HubConnectionBuilder()
-            .withUrl(`${API_BASE_URL.replace(/\/api$/, '')}/hubs/orders`)
+            .withUrl(`${API_BASE_URL.replace(/\/api$/, '')}/hubs/orders`, { withCredentials: false })
             .withAutomaticReconnect()
             .configureLogging(LogLevel.Warning)
             .build();

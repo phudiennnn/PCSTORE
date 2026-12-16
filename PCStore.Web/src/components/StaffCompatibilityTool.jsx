@@ -16,12 +16,12 @@ const formatPrice = value => `${Number(value || 0).toLocaleString('vi-VN')} đ`;
 
 export default function StaffCompatibilityTool() {
   const [products, setProducts] = useState([]);
-  const [selectedParts, setSelectedParts] = useState({});
+  const [selection, setSelection] = useState({ parts: {}, revision: 0 });
+  const { parts: selectedParts, revision } = selection;
   const [search, setSearch] = useState('');
   const [catalogLoading, setCatalogLoading] = useState(true);
-  const [checking, setChecking] = useState(false);
-  const [report, setReport] = useState(null);
-  const [error, setError] = useState('');
+  const [catalogError, setCatalogError] = useState('');
+  const [checkResult, setCheckResult] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -30,7 +30,7 @@ export default function StaffCompatibilityTool() {
         const catalog = await productService.getProducts();
         if (active) setProducts(catalog);
       } catch (loadError) {
-        if (active) setError(getApiErrorMessage(loadError, 'Không thể tải danh sách linh kiện. Vui lòng thử lại.'));
+        if (active) setCatalogError(getApiErrorMessage(loadError, 'Không thể tải danh sách linh kiện. Vui lòng thử lại.'));
       } finally {
         if (active) setCatalogLoading(false);
       }
@@ -46,25 +46,24 @@ export default function StaffCompatibilityTool() {
     [selectedParts]
   );
   const selectedIdsKey = selectedIds.join(',');
+  const currentResult = checkResult?.revision === revision ? checkResult : null;
+  const report = currentResult?.report;
+  const error = catalogError || currentResult?.error;
+  const checking = Boolean(selectedIdsKey && !currentResult);
 
   useEffect(() => {
     if (!selectedIdsKey) return undefined;
 
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
-      setChecking(true);
-      setError('');
       try {
         const productIds = selectedIdsKey.split(',').map(Number);
         const result = await staffService.checkPcCompatibility(productIds, { signal: controller.signal });
-        if (!controller.signal.aborted) setReport(result);
+        if (!controller.signal.aborted) setCheckResult({ revision, report: result });
       } catch (checkError) {
         if (!controller.signal.aborted) {
-          setReport(null);
-          setError(getApiErrorMessage(checkError, 'Không thể kiểm tra tương thích cấu hình.'));
+          setCheckResult({ revision, error: getApiErrorMessage(checkError, 'Không thể kiểm tra tương thích cấu hình.') });
         }
-      } finally {
-        if (!controller.signal.aborted) setChecking(false);
       }
     }, 180);
 
@@ -72,7 +71,7 @@ export default function StaffCompatibilityTool() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [selectedIdsKey]);
+  }, [revision, selectedIdsKey]);
 
   const filteredProducts = useMemo(() => {
     const term = search.trim().toLocaleLowerCase('vi');
@@ -83,18 +82,19 @@ export default function StaffCompatibilityTool() {
   }, [products, search]);
 
   const addProduct = product => {
-    setSelectedParts(current => ({ ...current, [product.categoryType]: product }));
+    setSelection(current => current.parts[product.categoryType]?.id === product.id
+      ? current
+      : { parts: { ...current.parts, [product.categoryType]: product }, revision: current.revision + 1 });
     setSearch('');
   };
 
   const removeProduct = categoryType => {
-    const next = { ...selectedParts };
-    delete next[categoryType];
-    setSelectedParts(next);
-    if (Object.keys(next).length === 0) {
-      setChecking(false);
-      setReport(null);
-    }
+    setSelection(current => {
+      if (!Object.hasOwn(current.parts, categoryType)) return current;
+      const parts = { ...current.parts };
+      delete parts[categoryType];
+      return { parts, revision: current.revision + 1 };
+    });
   };
 
   const applyReplacement = suggestion => {

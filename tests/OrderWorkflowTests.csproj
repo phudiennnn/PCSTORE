@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="OrderWorkflowTests.cs" />
+    <Compile Include="../PCStore.API/Services/OrderWorkflow.cs" Link="OrderWorkflow.cs" />
+    <Compile Include="../PCStore.Core/Enums/OrderStatus.cs" Link="OrderStatus.cs" />
+  </ItemGroup>
+</Project>

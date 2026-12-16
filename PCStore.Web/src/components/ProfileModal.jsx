@@ -91,8 +91,8 @@ export default function ProfileModal({ isOpen, onClose, currentUser, onUserUpdat
       return;
     }
 
-    if (passwordForm.newPassword.length < 6) {
-      setAlert({ type: 'error', message: 'Mật khẩu mới phải có tối thiểu 6 ký tự.' });
+    if (passwordForm.newPassword.length < 8) {
+      setAlert({ type: 'error', message: 'Mật khẩu mới phải có tối thiểu 8 ký tự.' });
       return;
     }
 
@@ -109,6 +109,7 @@ export default function ProfileModal({ isOpen, onClose, currentUser, onUserUpdat
         newPassword: passwordForm.newPassword
       });
 
+      if (res.accessToken) onUserUpdated?.({}, res.accessToken);
       setAlert({ type: 'success', message: res.message || 'Đổi mật khẩu thành công!' });
       setPasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
     } catch (err) {
@@ -244,7 +245,7 @@ export default function ProfileModal({ isOpen, onClose, currentUser, onUserUpdat
                     value={passwordForm.newPassword}
                     onChange={(e) => setPasswordForm({ ...passwordForm, newPassword: e.target.value })}
                     required
-                    placeholder="Tối thiểu 6 ký tự"
+                    placeholder="Tối thiểu 8 ký tự"
                     style={styles.input}
                   />
                 </div>

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "test": "node --experimental-vm-modules --test scripts/*.test.mjs && node --experimental-vm-modules scripts/test-staff-queues.mjs && node --experimental-vm-modules scripts/test-admin-workflows.mjs",
     "lint": "eslint .",
     "preview": "vite preview"
   },
