@@ -12,6 +12,7 @@ import StaffPanel from './components/StaffPanel';
 import AdminPanel from './components/AdminPanel';
 import AIChatBox from './components/AIChatBox';
 import ProductGallery from './components/ProductGallery';
+import ProductReviews from './components/ProductReviews';
 import { buildLineTotal, formatBuildPrice, sumBuildPrices } from './services/buildPricing';
 import useShopCart, { readCustomerCart } from './services/useShopCart';
 
@@ -2659,6 +2660,10 @@ export default function App() {
                       <span className="text-[10px] font-bold text-blue-600 uppercase">{selectedProduct.brand}</span>
                       <h2 className="text-base font-black text-slate-900 leading-snug">{selectedProduct.name}</h2>
                       <p className="text-xs text-slate-500 mt-1">Mã sản phẩm: <strong className="text-slate-700">{selectedProduct.sku || 'PC' + selectedProduct.id}</strong></p>
+                      <button type="button" onClick={() => document.getElementById('product-reviews')?.scrollIntoView({ block: 'start' })}
+                        className="mt-2 text-xs font-bold text-blue-700 hover:underline">
+                        Xem đánh giá{selectedProduct.reviewCount > 0 ? ` (${selectedProduct.reviewCount})` : ''}
+                      </button>
                     </div>
 
                     <div className="bg-red-50 border border-red-200 p-3 rounded-xl">
@@ -2934,6 +2939,7 @@ export default function App() {
                     )}
                   </div>
                 </div>
+                <ProductReviews key={selectedProduct.id} productId={selectedProduct.id} />
               </div>
             )}
           </div>

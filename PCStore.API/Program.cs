@@ -1423,7 +1423,9 @@ app.MapGet("/api/orders/user/{userId:int}", async (
                 d.Quantity,
                 d.UnitPrice,
                 imageUrl = d.Product.ImageUrl,
-                hasReviewed = context.Reviews.Any(r => r.UserId == userId && r.ProductId == d.ProductId)
+                hasReviewed = context.Reviews.Any(r => r.UserId == userId && r.ProductId == d.ProductId),
+                reviewId = context.Reviews.Where(r => r.UserId == userId && r.ProductId == d.ProductId)
+                    .OrderByDescending(r => r.CreatedAt).ThenByDescending(r => r.Id).Select(r => (int?)r.Id).FirstOrDefault()
             }).ToList(),
             statusHistory = o.StatusHistory.OrderBy(h => h.ChangedAt).Select(h => new
             {
@@ -1483,7 +1485,9 @@ app.MapGet("/api/orders/user/{userId:int}/{orderId:int}", async (
                 d.Quantity,
                 d.UnitPrice,
                 imageUrl = d.Product.ImageUrl,
-                hasReviewed = context.Reviews.Any(r => r.UserId == userId && r.ProductId == d.ProductId)
+                hasReviewed = context.Reviews.Any(r => r.UserId == userId && r.ProductId == d.ProductId),
+                reviewId = context.Reviews.Where(r => r.UserId == userId && r.ProductId == d.ProductId)
+                    .OrderByDescending(r => r.CreatedAt).ThenByDescending(r => r.Id).Select(r => (int?)r.Id).FirstOrDefault()
             }).ToList(),
             statusHistory = o.StatusHistory.OrderBy(h => h.ChangedAt).Select(h => new
             {

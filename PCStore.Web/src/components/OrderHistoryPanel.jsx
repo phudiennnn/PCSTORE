@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
-import { ClipboardList, Loader2, Package, X } from 'lucide-react';
-import { getApiErrorMessage, orderService } from '../services/api';
+import { ClipboardList, Loader2, Package, Star, X } from 'lucide-react';
+import { getApiErrorMessage, orderService, reviewService } from '../services/api';
 import { buildLineTotal, formatBuildPrice } from '../services/buildPricing';
 import { deliveryConfirmationLabels } from '../services/orderDelivery';
+import OrderReviewForm from './OrderReviewForm';
+import ProductReviews from './ProductReviews';
 
 const STATUS_LABELS = {
   Pending: 'Chờ xử lý',
@@ -31,6 +33,8 @@ export default function OrderHistoryPanel({ userId, onClose }) {
   const [requestDraft, setRequestDraft] = useState(null);
   const [requestLoadingId, setRequestLoadingId] = useState(null);
   const [requestMessage, setRequestMessage] = useState('');
+  const [openReview, setOpenReview] = useState(null);
+  const [submittedReviews, setSubmittedReviews] = useState({});
 
   useEffect(() => {
     let active = true;
@@ -63,6 +67,23 @@ export default function OrderHistoryPanel({ userId, onClose }) {
       setRequestMessage(getApiErrorMessage(requestError, 'Không gửi được yêu cầu xử lý đơn.'));
     } finally {
       setRequestLoadingId(null);
+    }
+  };
+
+  const submitReview = async (orderId, productId, rating, comment) => {
+    try {
+      const review = await reviewService.createReview(productId, { userId, orderId, rating, comment });
+      setSubmittedReviews(current => ({ ...current, [productId]: review.id }));
+    } catch (error) {
+      if (error.response?.status === 409) {
+        const order = await orderService.getUserOrderById(userId, orderId);
+        const reviewId = order.items.find(item => item.productId === productId)?.reviewId;
+        if (reviewId) {
+          setSubmittedReviews(current => ({ ...current, [productId]: reviewId }));
+          return;
+        }
+      }
+      throw error;
     }
   };
 
@@ -109,12 +130,38 @@ export default function OrderHistoryPanel({ userId, onClose }) {
 
                   <div className="space-y-4 p-3 sm:p-4">
                     <ul className="divide-y divide-slate-100 text-[13px] leading-5">
-                      {order.items?.map((item, index) => (
-                        <li key={`${item.productId}-${index}`} className="flex justify-between gap-3 py-1.5 first:pt-0 last:pb-0">
-                          <span className="min-w-0 wrap-anywhere font-medium text-slate-700">{item.productName} <span className="whitespace-nowrap text-slate-500">× {item.quantity}</span></span>
-                          <span className="shrink-0 whitespace-nowrap font-semibold tabular-nums text-slate-900">{formatBuildPrice(buildLineTotal(item.unitPrice, item.quantity))}</span>
-                        </li>
-                      ))}
+                      {order.items?.map((item, index) => {
+                        const reviewKey = `order-review-${order.id}-${index}`;
+                        const reviewId = submittedReviews[item.productId] ?? item.reviewId;
+                        const canWrite = order.status === 'Completed' && !item.hasReviewed;
+                        const expanded = openReview === reviewKey;
+                        return (
+                          <li key={`${item.productId}-${index}`} className="space-y-2 py-2 first:pt-0 last:pb-0">
+                            <div className="flex justify-between gap-3">
+                              <span className="min-w-0 wrap-anywhere font-medium text-slate-700">{item.productName} <span className="whitespace-nowrap text-slate-500">× {item.quantity}</span></span>
+                              <span className="shrink-0 whitespace-nowrap font-semibold tabular-nums text-slate-900">{formatBuildPrice(buildLineTotal(item.unitPrice, item.quantity))}</span>
+                            </div>
+                            {(reviewId || canWrite) && (
+                              <button type="button" aria-expanded={expanded} aria-controls={expanded ? reviewKey : undefined}
+                                aria-label={`${reviewId ? 'Xem đánh giá' : 'Đánh giá'} ${item.productName}`}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700 hover:bg-blue-100"
+                                onClick={() => setOpenReview(expanded ? null : reviewKey)}>
+                                <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                                {reviewId ? 'Xem đánh giá của bạn' : 'Đánh giá sản phẩm'}
+                              </button>
+                            )}
+                            {expanded && (
+                              <div id={reviewKey}>
+                                {reviewId ? (
+                                  <ProductReviews key={reviewId} productId={item.productId} reviewId={reviewId} />
+                                ) : canWrite && (
+                                  <OrderReviewForm onSubmit={(rating, comment) => submitReview(order.id, item.productId, rating, comment)} />
+                                )}
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
                     </ul>
 
                     <div className="flex flex-wrap items-end justify-between gap-3 rounded-xl bg-slate-50 px-3 py-2.5">

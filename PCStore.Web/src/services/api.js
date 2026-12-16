@@ -64,6 +64,7 @@ export const productService = {
 
 export const reviewService = {
     getReviews: async (productId) => (await apiClient.get(`/products/${productId}/reviews`)).data,
+    getReview: async (productId, reviewId) => (await apiClient.get(`/products/${productId}/reviews/${reviewId}`)).data,
     createReview: async (productId, data) => (await apiClient.post(`/products/${productId}/reviews`, data)).data,
 };
 
